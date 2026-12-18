@@ -7,9 +7,16 @@ De fyra 2K-materialen används i marken och på lassens ytor. Färgtexturen inne
 - Grus [Gravel Floor 02](https://polyhaven.com/a/gravel_floor_02)
 - Gräsmark [Grass Ground](https://polyhaven.com/a/grass_ground)
 
-Materialen är hämtade från Poly Haven under [CC0](https://polyhaven.com/license). Krossberg använder grusskanningen i grövre skala med kallare färg.
+Materialen är hämtade från Poly Haven under [CC0](https://polyhaven.com/license).
 
 `tools/prepare-surfaces.mjs` skapar reproducerbara, filtrerade 2048px-varianter i `Prepared/`.
 Sand härleds från jordskanningen, lera från den våta lerskanningen och berg från gruset.
-Färgkontrast och råhet filtreras separat; originalfilerna ändras inte. Dessa är bearbetade
-CC0-material, inte ytterligare fotografiska skanningar. Se `TERRAIN-RENDERING.md` för rendering och verifiering.
+För de tre härledda materialen ger periodiska höjdfält sandkorn, veck och brottytor.
+Samma fält styr färg, råhet och egna DirectX-normaler. Höjdfälten används bara för ljussättning.
+Alla sju material har 2048 × 2048 texlar. De fyra originalparen ligger kvar oförändrade.
+Se [den visuella genomgången](../../docs/VISUAL_UPGRADE.md) för jämförelsebilder och kontroller.
+
+
+### Fordon
+
+`tools/machine-surfaces.mjs` framställer två egna sömlösa datakartor på 2048 × 2048 pixlar vid normal förberedelse. `Machine_Masks` innehåller avlagringsmönster i rött, ytvariation i grönt, nötningsspår i blått och stänk i alfa. Importen använder linjär BC7. `Machine_Normal` använder BC5 med tangentnormaler längs UV-axlarna. Den befintliga lerskanningen ger smutslagret färg och ytterligare relief. Grundfärger för metall och lack anges i linjärt ljus. Maskerna har ingen inbakad belysning.

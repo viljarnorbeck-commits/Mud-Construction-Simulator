@@ -95,7 +95,7 @@ $appLocal = Join-Path $EngineRoot 'Engine/Binaries/ThirdParty/AppLocalDependenci
 $cookArguments = @(
     'BuildCookRun', "-project=$project", '-platform=Win64', '-clientconfig=Shipping',
     '-build', '-cook', '-stage', '-pak', '-iostore', '-package', '-archive',
-    "-archivedirectory=$dist", '-unattended', '-nop4'
+    "-archivedirectory=$dist", "-stagingdirectory=$(Join-Path $dist 'Stage')", '-unattended', '-nop4'
 )
 if (Test-Path -LiteralPath (Join-Path $appLocal 'Win64') -PathType Container) {
     $cookArguments += "-applocaldirectory=$appLocal"

@@ -9,11 +9,11 @@ No reference-game assets or code are included.
 The previous surface used metre-scale triangles, coarse skirts and four shared material channels.
 `TerrainSurface.h` now reconstructs a monotone surface from the existing physical columns.
 It preserves column heights and bounds the interpolation, with no added geometric noise.
-The near mesh, vehicle height queries and near collision mesh share half-metre triangles.
+The near mesh, vehicle height queries and near collision mesh share quarter-metre triangles.
 Simulation layers, packing, material inventories and the saved column schema are unchanged.
 
-Rendering uses 0.5/1/2/4 m spacing with distance hysteresis. Every LOD has the same
-half-metre boundary samples and global normals. Boundary fans replace skirts and T-junctions.
+Rendering uses 0.25/1/2/4 m spacing with distance hysteresis. Every LOD has the same
+quarter-metre boundary samples and global normals. Boundary fans replace skirts and T-junctions.
 Near collision uses the detailed surface; distant LOD interiors approximate it as usual.
 Reconstruction samples are cached and invalidated around edits and on restoration.
 The existing two-chunk update limit is retained. Near meshes also keep their topology and
@@ -31,6 +31,9 @@ Ground shaders use weighted triplanar projection on steep faces, explicit textur
 distance-faded normal relief and branches that skip absent material layers. Broad variation
 and work-finish tinting are restrained. Wet material has a moderate roughness response.
 Cargo materials use the same prepared sources with stable mesh UVs.
+The current ground pass uses separate mineral normal maps, wear in vertex blue and
+top-layer packing in UV3.y. See [the Valley comparison](docs/VISUAL_UPGRADE.md) for
+the current review commands and the follow-up check of incremental updates.
 
 Soft-earth crumbs are smaller and rounded. Sand and clay have continuous cargo surfaces
 without angular rock scatter. Aggregate retains restrained angular fragments. The dozer bank
@@ -45,10 +48,10 @@ filtering and sharpening remain bounded to avoid amplifying grain.
 
 Build with `tools/build-windows.ps1 -Target Editor`; header generation is forced to prevent
 stale reflected class layouts after structural changes. For an existing editor build, run
-`tools/rebuild-terrain-art.py` using Unreal's Python commandlet, for example:
+`tools/rebuild-terrain-art.py` in the full editor so StaticMeshEditorSubsystem can build LODs and collision.
 
 ```powershell
-& "$engine/Engine/Binaries/Win64/UnrealEditor-Cmd.exe" $project -run=pythonscript "-script=$PWD/tools/rebuild-terrain-art.py" -NoLiveCoding -unattended -NullRHI
+& "$engine/Engine/Binaries/Win64/UnrealEditor-Cmd.exe" $project "-ExecutePythonScript=$PWD/tools/rebuild-terrain-art.py" -NoLiveCoding -unattended -NullRHI
 ```
 
 `tools/render-material-review.ps1` produces near, overview and work PNGs with fixed cameras,

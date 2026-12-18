@@ -82,10 +82,10 @@ int main()
             const Point CylinderBase = TiltBase;
             const Point CylinderRod = RockerPin + Rotate(TiltRod, RockerAngle);
             const double TiltLength = Length(CylinderRod - CylinderBase);
-            assert(TiltLength > 148 && TiltLength < 240);
+            assert(TiltLength > TiltBarrel && TiltLength < 240);
             const Point LiftEnd = Mount + Rotate(LiftRod, Boom * ToRadians);
             const double LiftLength = Length(LiftEnd - LiftBase);
-            assert(LiftLength > 170 && LiftLength < 300);
+            assert(LiftLength > LiftBarrel && LiftLength < 300);
             assert(Clear(std::array<Point, 2>{CylinderBase, CylinderRod}, 9.5));
         }
     }

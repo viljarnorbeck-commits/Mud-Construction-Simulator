@@ -71,8 +71,36 @@ void Benchmark(const char* Name, int Areas, double Amount, bool Repeated)
         << " ms, peak active " << PeakActive << '\n';
 }
 
+void SettledBank()
+{
+    Grid G;
+    std::vector<float> Bed(G.Cells.size(),2.f);
+    const int Crest=32*Grid::Size+32;
+    G.Cells[Crest].Bedrock=2.;
+    Bed[Crest]=4.f;
+    auto Step=[&](){
+        return G.Flow.Step(1./60,768,[&](int I)->Column&{return G.Cells[I];},
+            [](int){return .91;},[](int){},Bed.data());
+    };
+    G.Flow.WakeArea(Crest);
+    Near(Step(),0.);
+    assert(!G.Flow.ActiveCells());
+    G.Cells[Crest+1].Cut(.65);
+    const double Mass=G.Mass();
+    G.Flow.WakeArea(Crest+1);
+    assert(Step()>0.);
+    assert(G.Cells[Crest].Height()<4.);
+    Near(G.Mass(),Mass);
+    G.Cells[Crest].Add(Material::Gravel,1.3);
+    const double Loaded=G.Mass();
+    G.Flow.WakeArea(Crest);
+    assert(Step()>0.);
+    Near(G.Mass(),Loaded);
+}
+
 int main()
 {
+    SettledBank();
     const int Center = 32 * Grid::Size + 32;
     {
         Grid Dry,Wet;Wet.Wet=1;

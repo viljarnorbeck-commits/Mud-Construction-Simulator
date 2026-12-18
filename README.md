@@ -82,27 +82,31 @@ Med **C** växlar du mellan hytten och kameran utanför maskinen. Instrumentet i
 
 Tryck **E** för att kliva ur. Till fots följer kameran föraren i tredje person. Rör dig med **WASD** eller vänster spak, spring fortare med **Skift** eller tryck på vänster spak, och hoppa med **mellanslag** eller **A** på handkontrollen. Använd scrollhjulet för att ändra kamerans avstånd och tryck **E** igen när du står nära en hytt.
 
-Grävarens grundreglage följer Volvo-grävaren i Farming Simulator 25.
+Grävarens musreglage grupperar bom och skopa på vänster knapp, sticka och sväng på höger.
 
 | Håll in | Dra upp / ned | Dra vänster / höger |
 |---|---|---|
-| Vänster musknapp | Höj / sänk bommen | Sväng vänster / höger |
-| Höger musknapp | Sträck ut / dra in stickan | Öppna / slut skopan |
+| Vänster musknapp | Höj / sänk bommen | Öppna / slut skopan |
+| Höger musknapp | Sträck ut / dra in stickan | Sväng vänster / höger |
 | Båda musknapparna | Slut / öppna skopan | Luta skopan åt vänster / höger |
 
 Med tangentbordet höjer och sänker **J/N** bommen, och **K/M** svänger åt höger och vänster. Håll **Skift** för att i stället styra stickan med **J/N** och sluta eller öppna skopan med **K/M**. På handkontroll använder du höger spak med **LB** för bom/sväng, **RB** för sticka/skopa eller båda för sidolutning.
 
 På hjullastaren håller du vänster musknapp och drar uppåt eller nedåt för att röra lastararmen. Dra åt vänster för att vinkla skopan bakåt och åt höger för att tippa. Med höger musknapp kan du också vinkla skopan genom att dra uppåt eller nedåt. På schaktmaskinen styr valfri musknapp bladets höjd.
 
-## Testa 4K och 120 fps
+## Grafikprofiler och mätning
 
-Standardprofilen sätter ett tak på 120 fps med TSR från 50 % intern upplösning och behåller högsta texturkvaliteten. För att testa med en bestämd bildyta, ange till exempel `-Fullscreen -ResX=3840 -ResY=2160 -ForceRes` på en 4K-skärm med minst 120 Hz. Startargumentet `-MudHighResolution` väljer i stället skrivbordets upplösning med 100 % intern renderingsskala.
+Grafikvalen sparas i Windows-profilen. Taket för nya profiler är 120 fps. Faktisk bildfrekvens beror på scen, upplösning och tillgänglig GPU-effekt. **F6** växlar mellan fönster och kantlös helskärm. I Windows Sandbox växlar **Ctrl+Alt+Pause/Break** helskärm för själva Sandbox-fönstret.
 
-**F6** växlar mellan ett vanligt fönster och kantlös helskärm på skrivbordets upplösning. I Windows Sandbox växlar **Ctrl+Alt+Pause/Break** helskärm för själva Sandbox-fönstret. **F7** väljer en profil med 67 % intern upplösning och lägre detaljinställningar. **F8** väljer 100 % intern upplösning med högsta texturkvalitet och 16× anisotropisk filtrering.
+| Tangent | Profil | Intern upplösning vid 1920 × 1080 med TSR |
+| --- | --- | --- |
+| F8 | Hög kvalitet, standard för nya spelare | 1920 × 1080 |
+| F4 | Balanserad, lägre skuggkostnad och enklare reflexer | 1440 × 810 |
+| F7 | Prestanda, kortare sikt för smådetaljer och enklare effekter | cirka 1120 × 630 |
 
-Lägg till `-MudBenchmark` vid start för att mäta 30 sekunder under upprepad tippning vid det södra vadet. Ramtiderna skrivs till `Saved/Benchmark.csv`. Jämför snitt och 99:e percentilen på samma dator med samma upplösning. För 120 fps motsvarar rambudgeten 8,33 ms.
+`-MudHighResolution` väljer skrivbordets upplösning och behåller den sparade grafikprofilen. `-MudPreset=Quality`, `-MudPreset=Balanced` och `-MudPreset=Performance` väljer och sparar uttryckligen en ny profil.
 
-På RTX 4070 Laptop gav standardprofilen med det aktuella vattenmaterialet 119,6 fps i snitt vid 3 200 × 2 000 och 9,20 ms vid 99:e percentilen. Före vattenuppdateringen gav en 4K-bildyta i fönster på samma dator 114,1 fps med 50 % intern upplösning och 119,0 fps med 44 %. Upprepa 4K-testet med `-Windowed -ResX=3840 -ResY=2160 -ForceRes -MudBenchmark -ExecCmds="sg.ResolutionQuality 44"`.
+Kör `./tools/measure-valley.ps1 -Package 'Dist/<bygge>/Windows' -Output Saved/Performance/Run01 -Preset Balanced -Seconds 20 -Passes 4` från projektroten. Använd en ny resultatmapp varje gång. Provet kör med isolerad profil. `-Visible` visar spelfönstret. [Mätmetod, resultat och begränsningar](docs/VISUAL_UPGRADE.md#prestanda-i-valley).
 
 Fristående test av massbalans, last och bärighet kan köras med en C++17-kompilator.
 

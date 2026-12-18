@@ -11,6 +11,13 @@ constexpr double PushLength=420,PushHalfWidth=156,HalfBlade=172,MaxYaw=25,MaxTil
 constexpr double MinLift=-.28,MaxLift=1.05;
 struct Point { double X,Y,Z; };
 constexpr Point Pivot{-115,0,51},Pin{-40,0,55};
+// Centimetres. Lift terminates on the C-frame, yaw on the crosshead,
+// roll on the blade. No yaw cylinder follows the blade's independent roll.
+constexpr Point LiftBase{100,110,195},LiftEnd{PushLength-74,70,9};
+constexpr Point AngleBase{PushLength-112,PushHalfWidth,32},AngleEnd{-22,84,28};
+constexpr Point RollBase{-15,8,50},RollEnd{-39,-55,92};
+constexpr double LiftBarrel=119,AngleBarrel=94,RollBarrel=51,Thickness=8;
+constexpr Point Side(Point P,double Sign){return {P.X,P.Y*Sign,P.Z};}
 inline double FrameAngle(double Lift){return std::asin(std::clamp((Lift*100+Pin.Z-Pivot.Z)/PushLength,-1.,1.));}
 inline Point Pitch(Point P,double Angle){return {P.X*std::cos(Angle)-P.Z*std::sin(Angle),P.Y,P.X*std::sin(Angle)+P.Z*std::cos(Angle)};}
 inline Point Rotate(Point P,double Yaw,double Tilt)

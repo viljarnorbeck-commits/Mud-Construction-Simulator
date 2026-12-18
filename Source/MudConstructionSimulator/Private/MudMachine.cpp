@@ -1,5 +1,6 @@
 #include "MudMachine.h"
 #include "LoaderRig.h"
+#include "MudLiner.h"
 
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -39,26 +40,18 @@ const FSpec& Spec(EMudMachine Kind) { return Specs[static_cast<uint8>(Kind)]; }
 constexpr const TCHAR* CargoPaint[] = { TEXT("Loose"), TEXT("LooseGravel"), TEXT("LooseRock"), TEXT("LooseSand"), TEXT("LooseClay") };
 constexpr const TCHAR* SurfacePaint[] = { TEXT("PayloadSoil"), TEXT("PayloadGravel"), TEXT("PayloadRock"), TEXT("PayloadSand"), TEXT("PayloadClay") };
 
-double CargoHeapHeight(double X, double Y)
-{
-    const double Profile = FMath::Max(0.0, 1.0 - FMath::Pow(FMath::Abs(X * 2), 2.8) - FMath::Pow(FMath::Abs(Y * 2), 2.2));
-    // Match the surface exported by unreal_foliage.cargo_surface().
-    const double Shape = 0.70 + 0.055 * FMath::Sin(X * 19 + Y * 12) + 0.035 * FMath::Sin(X * 31 - Y * 22);
-    return FMath::Pow(Profile, 0.87) * 100.0 * Shape;
-}
-
 const FVector BucketLip(-123, 0, -64);
 constexpr double BucketHalfWidthCm = 88;
 constexpr double BucketOuterToothCm = BucketHalfWidthCm - 10;
 constexpr double BucketFloorCm = -68;
 constexpr double BucketRearCm = 24;
 constexpr double BucketCrownCm = 16;
-const FVector ExcavatorPayloadSize(0.99, 1.53, 0.89);
 const FVector StickRockerPin(195, 0, 14);
 const FVector BucketLinkPin(26, 0, 17);
 constexpr double RockerLength = 57;
 constexpr double BucketLinkLength = 57;
-const FVector BladeLip(12, 0, -26.5);
+const FVector BladeLip(DozerRig::Edge(0).X,0,DozerRig::Edge(0).Z);
+FVector RigPin(DozerRig::Point P,double Side=1){return {P.X,P.Y*Side,P.Z};}
 const FVector BladeMount(289, 0, 0);
 constexpr double DumpCurl = -93;
 constexpr RunningGear::TrackPath BeltPath{1.70, 0.47};
@@ -81,6 +74,16 @@ UMaterialInterface* PaintMaterial(const TCHAR* Name)
 
 FVector2D Horizontal(const FVector& Value) { return FVector2D(Value.X, Value.Y); }
 FVector LoaderPin(LoaderRig::Point Point) { return FVector(Point.X, 0, Point.Z); }
+
+// Locate the compacted core at the cutting edge independently of the visible
+// runout. Both manual unloading and lifting leave it on the last worked strip.
+FVector2D BladeDeposit(const FTransform& Pose,double Fraction,double Moisture)
+{
+    const FVector2D Edge=Horizontal(Pose.TransformPosition(BladeLip))*.01;
+    const FVector2D Across=Horizontal(Pose.GetUnitAxis(EAxis::Y)).GetSafeNormal();
+    const double Run=FMath::Lerp(.48,2.31,FMath::Sqrt(FMath::Clamp(Fraction,0.,1.)))*(1.-Moisture*.15);
+    return Edge+FVector2D(Across.Y,-Across.X)*(Run*.5-.14);
+}
 }
 
 const FVector AMudMachine::BoomMount(15, 38, 84);
@@ -88,7 +91,7 @@ const FVector AMudMachine::StickMount(344, 0, 0);
 const FVector AMudMachine::BucketMount(225, 0, 0);
 const FVector AMudMachine::StickRamPin(-38, 0, 59);
 const FVector AMudMachine::BucketRamBase(49, 0, 58);
-const FVector AMudMachine::DozerPushPivot(-115, 0, 51);
+const FVector AMudMachine::DozerPushPivot=RigPin(DozerRig::Pivot);
 const FVector AMudMachine::DozerBladePin(DozerRig::Pin.X, DozerRig::Pin.Y, DozerRig::Pin.Z);
 const FVector AMudMachine::TruckBedHinge(-389, 0, 140);
 
@@ -123,6 +126,10 @@ UStaticMeshComponent* AMudMachine::Part(const TCHAR* Shape, const TCHAR* Paint, 
     Mesh->SetRelativeLocation(PositionCm);
     Mesh->SetRelativeScale3D(SizeM);
     Mesh->SetRelativeRotation(Rotation);
+    // Keep silhouettes and hydraulic members. Cull only genuinely small trim.
+    const double Extent=SizeM.GetAbsMax();
+    if(Extent<.42 && Extent>.001)
+        Mesh->SetCullDistance(FMath::Clamp(Extent*24000.,5400.,10000.));
     Mesh->RegisterComponent();
     return Mesh;
 }
@@ -326,94 +333,45 @@ void AMudMachine::AnimateRunningGear(double Distance, double YawRadians, double 
 }
 
 void AMudMachine::AddHydraulic(USceneComponent* Base, FVector BasePin, USceneComponent* End, FVector RodPin,
-    double LengthCm, double DiameterM)
+    double LengthCm, double DiameterM, int32 Stages, EAxis::Type PinAxis)
 {
     auto* Housing = Part(TEXT("Cylinder"), TEXT("Chassis"), Base, {}, FVector(DiameterM));
     auto* Rod = Part(TEXT("Cylinder"), TEXT("CylinderRod"), Base, {}, FVector(DiameterM * 0.56));
-    const FVector PinSize(DiameterM * 0.86, DiameterM * 0.86, DiameterM * 1.24);
-    Part(TEXT("Cylinder"), TEXT("Steel"), Base, BasePin, PinSize, FRotator(0, 0, 90));
-    Part(TEXT("Cylinder"), TEXT("Steel"), End, RodPin, PinSize, FRotator(0, 0, 90));
-    Hydraulics.Add({Base, End, Housing, Rod, BasePin, RodPin, LengthCm, DiameterM});
-}
-
-UProceduralMeshComponent* AMudMachine::BuildHeap(USceneComponent* Parent, FVector PositionCm, FVector SizeM)
-{
-    auto* Heap = NewObject<UProceduralMeshComponent>(this);
-    Heap->SetupAttachment(Parent);
-    Heap->SetRelativeLocation(PositionCm);
-    Heap->SetRelativeScale3D(SizeM);
-    Heap->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-    TArray<FVector> Vertices, Normals;
-    TArray<FVector2D> UV;
-    TArray<FProcMeshTangent> Tangents;
-    TArray<int32> Indices;
-    const int32 Across = Kind == EMudMachine::Dozer ? BladeHeapColumns : 25;
-    const int32 Wide = Kind == EMudMachine::Dozer ? BladeHeapRows : 17;
-    for (int32 Y = 0; Y < Wide; ++Y)
+    const FRotator Across=PinAxis==EAxis::X?FRotator(90,0,0):PinAxis==EAxis::Z?FRotator::ZeroRotator:FRotator(0,0,90);
+    const auto Eye=[&](USceneComponent* Parent,FVector P)
     {
-        for (int32 X = 0; X < Across; ++X)
-        {
-            const double U = static_cast<double>(X) / (Across - 1);
-            const double V = static_cast<double>(Y) / (Wide - 1);
-            const double CenteredX = U - 0.5, CenteredY = V - 0.5;
-            Vertices.Emplace(CenteredX * 100, CenteredY * 100, CargoHeapHeight(CenteredX, CenteredY));
-            const FVector Normal = FVector(
-                CargoHeapHeight(CenteredX - 0.02, CenteredY) - CargoHeapHeight(CenteredX + 0.02, CenteredY),
-                CargoHeapHeight(CenteredX, CenteredY - 0.02) - CargoHeapHeight(CenteredX, CenteredY + 0.02), 4.0).GetSafeNormal();
-            Normals.Add(Normal);
-            Tangents.Emplace(FVector::VectorPlaneProject(FVector::ForwardVector, Normal).GetSafeNormal(), false);
-            UV.Emplace(U * SizeM.X, V * SizeM.Y);
-            if (X == 0 || Y == 0)
-                continue;
-            const int32 Id = Y * Across + X;
-            Indices.Append({Id - Across - 1, Id - 1, Id - Across, Id - Across, Id - 1, Id});
-        }
-    }
-    Heap->CreateMeshSection_LinearColor(0, Vertices, Indices, Normals, UV, {}, Tangents, false, false);
-    Heap->SetMaterial(0, PaintMaterial(TEXT("Loose")));
-    Heap->RegisterComponent();
-    return Heap;
-}
-
-void AMudMachine::BuildCargoSurface(USceneComponent* Parent, FVector PositionCm, FVector SizeM)
-{
-    auto* Mesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Generated/CargoSurface.CargoSurface"));
-    if (!Mesh)
+        Part(TEXT("Cylinder"),TEXT("Chassis"),Parent,P,FVector(1.13,1.13,1.04)*DiameterM,Across);
+        Part(TEXT("Cylinder"),TEXT("Steel"),Parent,P,FVector(.72,.72,1.36)*DiameterM,Across);
+        Part(TEXT("Cylinder"),TEXT("WornSteel"),Parent,P,FVector(.42,.42,1.42)*DiameterM,Across);
+    };
+    Eye(Base,BasePin);Eye(End,RodPin);
+    // The following coordinates are in the unit cylinder's local space.
+    Part(TEXT("Cylinder"),TEXT("Steel"),Housing,{0,0,46},{1.13,1.13,.073});
+    Part(TEXT("Cylinder"),TEXT("Rubber"),Housing,{0,0,49.8},{.97,.97,.014});
+    Part(TEXT("Cylinder"),TEXT("WornSteel"),Housing,{0,0,-41},{1.065,1.065,.044});
+    FHydraulicRig Link{Base,End,Housing,Rod,BasePin,RodPin,LengthCm,DiameterM,{}};
+    for(int32 I=1;I<Stages;++I)
     {
-        Payload = BuildHeap(Parent, PositionCm, SizeM);
-        return;
+        auto* Sleeve=Part(TEXT("Cylinder"),TEXT("CylinderRod"),Base,{},FVector(1));
+        Part(TEXT("Cylinder"),TEXT("Steel"),Sleeve,{0,0,47},{1.055,1.055,.052});
+        Link.Sleeves.Add(Sleeve);
     }
-    CargoSurface = NewObject<UStaticMeshComponent>(this);
-    CargoSurface->SetupAttachment(Parent);
-    CargoSurface->SetRelativeLocation(PositionCm);
-    CargoSurface->SetRelativeScale3D(SizeM);
-    CargoSurface->SetStaticMesh(Mesh);
-    CargoSurface->SetMaterial(0, PaintMaterial(SurfacePaint[0]));
-    CargoSurface->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-    CargoSurface->RegisterComponent();
+    Hydraulics.Add(MoveTemp(Link));
 }
 
-void AMudMachine::UpdateCargoGrains(const UMeshComponent& Surface, double Fraction)
+void AMudMachine::BuildCargoSurface(USceneComponent* Parent)
+{
+    Payload = NewObject<UProceduralMeshComponent>(this);
+    Payload->SetupAttachment(Parent);
+    Payload->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+    Payload->SetMaterial(0, PaintMaterial(SurfacePaint[0]));
+    Payload->RegisterComponent();
+}
+
+void AMudMachine::UpdateCargoGrains(const UMeshComponent& Surface, double Fraction,
+    const TArray<FVector>& Top, const TArray<double>& Thickness, int32 Columns, int32 Rows)
 {
     const double Volume = Cargo.Volume();
-    if (Volume <= 0.02)
-    {
-        if (RenderedCargo.Volume() > 0.02)
-            for (auto* Grains : CargoGrains)
-                if (Grains)
-                    Grains->SetVisibility(false);
-        RenderedCargo = {};
-        return;
-    }
-
-    double Change = 0;
-    for (size_t KindIndex = 0; KindIndex < MaterialCount; ++KindIndex)
-        Change += FMath::Abs(Cargo.Volumes[KindIndex] - RenderedCargo.Volumes[KindIndex]);
-    if (RenderedCargo.Volume() > 0.02 && Change < Capacity() * 0.016)
-        return;
-    RenderedCargo = Cargo;
-
-    const FTransform HeapPose = Surface.GetRelativeTransform();
     const int32 Count = FMath::Max(7, FMath::RoundToInt((TipBed ? 34 : 21) * FMath::Sqrt(Fraction)));
     FRandomStream Scatter(631 + 47 * static_cast<int32>(Kind));
     TArray<FTransform> Fragments[MaterialCount];
@@ -433,8 +391,9 @@ void AMudMachine::UpdateCargoGrains(const UMeshComponent& Surface, double Fracti
         const double Size = (Type == Material::Gravel ? FMath::Lerp(0.025, 0.065, SizeRoll) :
             Type == Material::Rock ? FMath::Lerp(0.092, 0.235, SizeRoll) : FMath::Lerp(0.028, 0.065, SizeRoll))
             * FMath::Lerp(0.54, 1.0, FMath::Sqrt(Fraction));
-        const FVector Location = HeapPose.TransformPosition(FVector(X * 100, Y * 100, CargoHeapHeight(X, Y))) -
-            FVector(0, 0, Size * 13.0);
+        const int32 Cell = FMath::RoundToInt((Y+.5)*(Rows-1))*Columns + FMath::RoundToInt((X+.5)*(Columns-1));
+        if (Thickness[Cell] < Size*65) continue;
+        const FVector Location = Top[Cell] - FVector(0, 0, Size * 13.0);
         const FRotator Rotation(Scatter.FRandRange(-18, 18), Scatter.FRandRange(0, 360), Scatter.FRandRange(-20, 20));
         Fragments[static_cast<size_t>(Type)].Emplace(Rotation, Location,
             FVector(Scatter.FRandRange(0.84, 1.22), 1.0, Type == Material::Soil ? 0.67 : 0.89) * Size);
@@ -485,6 +444,7 @@ void AMudMachine::BuildBucket()
         {27, BucketFloorCm}, {75, BucketFloorCm}, {-BucketLip.X - 19, BucketLip.Z + 1}};
     TArray<FVector> Vertices, Normals;
     TArray<FVector2D> UV;
+    TArray<FProcMeshTangent> Tangents;
     TArray<int32> Indices;
     const auto Face = [&](std::initializer_list<FVector> Corners)
     {
@@ -492,12 +452,16 @@ void AMudMachine::BuildBucket()
         const FVector* Points = Corners.begin();
         const auto Mirror = [](FVector Point) { return FVector(-Point.X, Point.Y, Point.Z); };
         const FVector Normal = FVector::CrossProduct(Mirror(Points[1] - Points[0]), Mirror(Points[2] - Points[0])).GetSafeNormal();
+        const FVector Axis=FMath::Abs(Normal.Y)>.9?FVector::ForwardVector:FVector::RightVector;
+        const FVector U=FVector::VectorPlaneProject(Axis,Normal).GetSafeNormal();
+        const FVector V=FVector::CrossProduct(Normal,U);
         for (const FVector& Source : Corners)
         {
             const FVector Point = Mirror(Source);
             Vertices.Add(Point);
             Normals.Add(Normal);
-            UV.Emplace(Point.X * 0.01, (Point.Y + Point.Z) * 0.01);
+            UV.Emplace(FVector::DotProduct(Point,U)*.01,FVector::DotProduct(Point,V)*.01);
+            Tangents.Emplace(U,false);
         }
         Indices.Append({Base, Base + 2, Base + 1});
         if (Corners.size() == 4)
@@ -510,6 +474,7 @@ void AMudMachine::BuildBucket()
         Face({{A.X - 4, HalfWidth, A.Y - 6}, {A.X - 4, -HalfWidth, A.Y - 6},
             {B.X - 4, -HalfWidth, B.Y - 6}, {B.X - 4, HalfWidth, B.Y - 6}});
     }
+    UnwrapBucketLiner(Vertices,Normals,UV,Tangents);
     for (const double Side : {-HalfWidth, HalfWidth})
     {
         const FVector Anchor(Profile[0].X, Side, Profile[0].Y);
@@ -524,8 +489,8 @@ void AMudMachine::BuildBucket()
     auto* Shell = NewObject<UProceduralMeshComponent>(this);
     Shell->SetupAttachment(BucketTiltPivot);
     Shell->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-    Shell->SetMaterial(0, PaintMaterial(TEXT("WornSteel")));
-    Shell->CreateMeshSection_LinearColor(0, Vertices, Indices, Normals, UV, {}, {}, false, false);
+    Shell->SetMaterial(0, PaintMaterial(TEXT("BedLiner")));
+    Shell->CreateMeshSection_LinearColor(0, Vertices, Indices, Normals, UV, {}, Tangents, false, false);
     Shell->RegisterComponent();
     BuildBucketEdge(BucketOuterToothCm, BucketLip);
 }
@@ -578,7 +543,7 @@ void AMudMachine::Initialize(EMudMachine Type, FVector2D Location, AMudTerrain& 
         for (const double Side : {-1.0, 1.0})
             AddHydraulic(Turret, BoomMount + FVector(-12, Side * 29, -54),
                 BoomPivot, {163, Side * 29, 22}, 135, 0.22);
-        AddHydraulic(BoomPivot, {158, 0, 91}, StickPivot, StickRamPin, 125, 0.18);
+        AddHydraulic(BoomPivot, {143, 0, 99}, StickPivot, StickRamPin, 148, 0.18);
         BucketLinkJoint = Pivot(StickPivot, StickRockerPin);
         BucketRocker = Part(TEXT("Cube"), TEXT("Steel"), StickPivot, {}, {RockerLength / 100, 0.21, 0.09});
         BucketLink = Part(TEXT("Cube"), TEXT("Chassis"), StickPivot, {}, {BucketLinkLength / 100, 0.19, 0.09});
@@ -588,7 +553,7 @@ void AMudMachine::Initialize(EMudMachine Type, FVector2D Location, AMudTerrain& 
         Part(TEXT("Cube"), TEXT("Chassis"), BucketTiltPivot, {-10, 0, -5}, {0.29, 0.46, 0.16});
         AddHydraulic(StickPivot, BucketRamBase, BucketLinkJoint, FVector::ZeroVector, 105, 0.15);
         BuildBucket();
-        BuildCargoSurface(BucketTiltPivot, {-51, 0, BucketFloorCm + 10}, ExcavatorPayloadSize);
+        BuildCargoSurface(BucketTiltPivot);
     }
     else if (Kind == EMudMachine::Dozer)
     {
@@ -599,14 +564,14 @@ void AMudMachine::Initialize(EMudMachine Type, FVector2D Location, AMudTerrain& 
         BuildDozerBody(Paint);
         for (const double Side : {-1.0, 1.0})
         {
-            AddHydraulic(Root, {150, Side * 110, 190}, DozerPushArms,
-                {DozerPushLength-40, Side*78, 15}, 100, .18);
-            AddHydraulic(DozerPushArms, {DozerPushLength-90, Side*DozerPushHalfWidth, 20}, Tool,
-                {-50, Side*85, 38}, 85, .14);
+            AddHydraulic(Root,RigPin(DozerRig::LiftBase,Side),DozerPushArms,
+                RigPin(DozerRig::LiftEnd,Side),DozerRig::LiftBarrel,.18);
+            AddHydraulic(DozerPushArms,RigPin(DozerRig::AngleBase,Side),DozerYawCarrier,
+                RigPin(DozerRig::AngleEnd,Side),DozerRig::AngleBarrel,.14,1,EAxis::Z);
         }
-        AddHydraulic(DozerYawCarrier,{-50,-55,-10},Tool,{-55,-60,76},40,.13);
+        AddHydraulic(DozerYawCarrier,RigPin(DozerRig::RollBase),Tool,RigPin(DozerRig::RollEnd),DozerRig::RollBarrel,.13,1,EAxis::X);
         BuildBlade(Paint);
-        Payload = BuildHeap(Root, {}, FVector::OneVector);
+        BuildCargoSurface(Root);
         Payload->SetAbsolute(true, true, true);
         if (auto* ClumpMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Generated/SpoilClump.SpoilClump")))
         {
@@ -632,37 +597,41 @@ void AMudMachine::Initialize(EMudMachine Type, FVector2D Location, AMudTerrain& 
         {
             const double Y = Side * LoaderRig::LiftArmAcross;
             AddHydraulic(Root, {LoaderRig::LiftBase.X, Y, LoaderRig::LiftBase.Z}, BoomPivot,
-                {LoaderRig::LiftRod.X, Y, LoaderRig::LiftRod.Z}, 170, 0.20);
-            AddHydraulic(Root, {35, Side * 47, 89}, RearFrame, {-57, Side * 66, 89}, 63, 0.11);
+                {LoaderRig::LiftRod.X, Y, LoaderRig::LiftRod.Z}, LoaderRig::LiftBarrel, 0.20);
+            AddHydraulic(Root, {35, Side * 47, 89}, RearFrame, {-57, Side * 66, 89}, 63, 0.11,1,EAxis::Z);
         }
         BucketLink = Part(TEXT("Cube"), TEXT("Chassis"), BoomPivot, {}, {LoaderRig::LinkLength / 100, 0.14, 0.12});
-        AddHydraulic(BoomPivot, LoaderPin(LoaderRig::TiltBase), LoaderRocker, LoaderPin(LoaderRig::TiltRod), 148, 0.21);
-        BuildLoaderBucket(145);
-        BuildCargoSurface(Tool, {100, 0, -35}, {1.00, 2.65, 0.92});
+        AddHydraulic(BoomPivot, LoaderPin(LoaderRig::TiltBase), LoaderRocker, LoaderPin(LoaderRig::TiltRod), LoaderRig::TiltBarrel, 0.21);
+        BuildLoaderBucket(LoaderRig::BucketHalfWidth);
+        BuildCargoSurface(Tool);
     }
     else if (Kind == EMudMachine::Truck)
     {
         TipBed = Pivot(Root, TruckBedHinge);
         TruckTailgate = Pivot(TipBed, {4, 0, 103});
-        AddHydraulic(Root, {52, 0, 107}, TipBed, {468, 0, 78}, 99, 0.26);
+        AddHydraulic(Root,{112,0,120},TipBed,{506,0,119},124,.26,5);
         BuildTruckBody(Paint);
         BuildTruckBed();
         Tool = Pivot(TipBed, {-17, 0, 10});
-        BuildCargoSurface(TipBed, {246, 0, 9}, {4.68, 2.24, 0.92});
+        BuildCargoSurface(TipBed);
     }
     else
     {
         auto* BedFrame = RearFrame.Get();
         TipBed = Pivot(BedFrame, {DumperBedHingeCm, 0, 135});
-        AddHydraulic(BedFrame, {-166, 0, 87}, TipBed, {210, 0, -17}, 72, 0.25);
         for (const double Side : {-1.0, 1.0})
-            AddHydraulic(Root, {DumperHingeCm + 48, Side * 56, 78}, BedFrame,
-                {DumperHingeCm - 55, Side * 69, 82}, 75, 0.15);
+        {
+            AddHydraulic(BedFrame,{-13,Side*151,120},TipBed,{176,Side*151,44},198,.17);
+            AddHydraulic(Root,{DumperHingeCm+61,Side*34,78},BedFrame,
+                {DumperHingeCm-76,Side*35,82},91,.15,1,EAxis::Z);
+        }
         BuildHaulerBody(Paint);
         Tool = Pivot(TipBed, {-59, 0, 30});
-        BuildCargoSurface(TipBed, {185, 0, 12}, {3.6, 2.14, 0.8});
+        BuildCargoSurface(TipBed);
     }
+    BuildMachineDetails(Paint);
     UpdatePose(Terrain);
+    BindFinish();
     if (TipBed) Terrain.RegisterMaterialReceiver(*this);
 }
 
@@ -1037,6 +1006,22 @@ void AMudMachine::Drive(double Dt, double Throttle, double Steering, bool bBrake
         if(TerrainPassage::Grounds(BeforeDepth,AfterDepth))return true;
         if (bArticulated || bTruck)
         {
+            if(Kind==EMudMachine::Loader)
+            {
+                FTransform Projected=GetActorTransform();
+                Projected.AddToTranslation(FVector(Next-Position,0)*100);
+                Projected.SetRotation(FRotator(0,NextHeading-Heading,0).Quaternion()*Projected.GetRotation());
+                const auto& Current=GetActorTransform();
+                const auto& Bucket=Tool->GetComponentTransform();
+                const auto& Arms=BoomPivot->GetComponentTransform();
+                for(const auto* Other:Fleet)
+                {
+                    if(!Other->TipBed||FVector2D::DistSquared(Next,Other->Position)>121)continue;
+                    const double Gap=Other->LoaderRimClearance(Bucket.GetRelativeTransform(Current)*Projected,
+                        Arms.GetRelativeTransform(Current)*Projected);
+                    if(Gap<2&&Gap<Other->LoaderRimClearance(Bucket,Arms)-.001)return true;
+                }
+            }
             const auto HitsObstacle = [&](FVector2D Before, FVector2D After)
             {
                 const FVector2D Delta = After - Before;
@@ -1129,6 +1114,7 @@ void AMudMachine::Drive(double Dt, double Throttle, double Steering, bool bBrake
         return;
     SoundTravel = (FMath::Abs(Travel) + FMath::Abs(Spin) +
         (bTracked ? FMath::Abs(YawRadians) * BeltPath.HalfStraight : 0)) / Dt;
+    RoadFinish(Terrain,Dt,SoundTravel*Dt);
     SoundSteering = FMath::Clamp(FMath::Abs(SteeringStep.FrontYaw - SteeringStep.RearYaw) / Dt, 0.0, 1.0);
     TrackTravel += FMath::Max(FMath::Abs(Travel), FMath::Abs(SteeringStep.RearTravel));
     TrackScrub += FMath::Abs(Spin) + (bTracked ? FMath::Abs(YawRadians) * BeltPath.HalfStraight :
@@ -1145,8 +1131,13 @@ void AMudMachine::Drive(double Dt, double Throttle, double Steering, bool bBrake
     if (bTracked)
     {
         for (const auto& Track : Tracks)
-            Terrain.PressTrack(Position + Side * Track.LateralM, Forward, ContactHalf,
-                ContactWidth*.5, FMath::Sign(Track.LateralM), Scrub, true, LoadFactor);
+        {
+            const FVector2D Contact=Position+Side*Track.LateralM;
+            const double Belt=Drivetrain.WheelSpeed-YawRadians*Track.LateralM/Dt;
+            Terrain.PressTrack(Contact,Forward,ContactHalf,ContactWidth*.5,FMath::Sign(Track.LateralM),Scrub,true,LoadFactor);
+            Terrain.ContactSpray(Contact-Forward*(FMath::Sign(Belt)*ContactHalf*.84),
+                -Forward*FMath::Sign(Belt)+Side*(FMath::Sign(Track.LateralM)*.45),FMath::Abs(Belt),Scrub,ImprintDistance);
+        }
     }
     else
     {
@@ -1175,6 +1166,9 @@ void AMudMachine::Drive(double Dt, double Throttle, double Steering, bool bBrake
             const double Area = 4 * Wheel.ContactHalfWidthM * Wheel.RadiusM * 0.48 * (Wheel.InnerTyreOffsetM != 0 ? 2 : 1);
             const double ContactPressure = FMath::Clamp(ContactMass * 9.81 / FMath::Max(0.05, Area) / 100.0, 0.2, 3.5);
             const double Pressure = ContactPressure * ImprintDistance / (0.55 * Steps);
+            Terrain.ContactSpray(Contact+TyreRight*(Outward*Wheel.ContactHalfWidthM*.94),
+                -TyreForward*FMath::Sign(Drivetrain.WheelSpeed)+TyreRight*(Outward*.68),
+                SoundTravel,WheelScrub,ImprintDistance*.55);
             const double HalfLength = Wheel.RadiusM * (0.48 + WheelScrub * 0.16);
             for (int32 Step = 1; Step <= Steps; ++Step)
             {
@@ -1330,7 +1324,96 @@ FVector AMudMachine::BedLoadPoint() const
         FVector(Kind == EMudMachine::Truck ? 246 : 185, 0, 8)) / 100 : FVector::ZeroVector;
 }
 
-bool AMudMachine::InterceptMaterial(FVector From, FVector& To, FVector& Velocity, Load& Material, bool bReceive)
+// Minimum vertical separation in the receiver frame. Clip segments to the metal
+// itself so that a bucket inside the bed may descend below an unobstructed rim.
+double AMudMachine::LoaderRimClearance(const FTransform& Bucket,const FTransform& Arms) const
+{
+    if(!TipBed) return BIG_NUMBER;
+    const auto& Frame=TipBed->GetComponentTransform();
+    const auto Shell=Bucket.GetRelativeTransform(Frame);
+    const auto Lift=Arms.GetRelativeTransform(Frame);
+    const bool Truck=Kind==EMudMachine::Truck;
+    double Gap=BIG_NUMBER;
+    const auto Rail=[&](FVector A,FVector B,double X0,double X1,double Y0,double Y1,double H0,double H1)
+    {
+        double Enter=0,Leave=1;
+        const auto Clip=[&](double Start,double Delta,double Low,double High)
+        {
+            if(FMath::Abs(Delta)<1.e-7)return Start>=Low&&Start<=High;
+            const double T0=(Low-Start)/Delta,T1=(High-Start)/Delta;
+            Enter=FMath::Max(Enter,FMath::Min(T0,T1));
+            Leave=FMath::Min(Leave,FMath::Max(T0,T1));
+            return Enter<=Leave;
+        };
+        if(!Clip(A.X,B.X-A.X,X0,X1)||!Clip(A.Y,B.Y-A.Y,Y0,Y1))return;
+        for(double T:{Enter,Leave})
+        {
+            const FVector P=FMath::Lerp(A,B,T);
+            Gap=FMath::Min(Gap,P.Z-FMath::Lerp(H0,H1,(P.X-X0)/(X1-X0)));
+        }
+    };
+    const auto Segment=[&](FVector A,FVector B)
+    {
+        for(double Sign:{-1.,1.})
+        {
+            if(Truck) Rail(A,B,0,TruckBedFrontCm,Sign*126-6,Sign*126+6,120,120);
+            else
+            {
+                Rail(A,B,12,63,Sign*122-6,Sign*122+6,65,88);
+                Rail(A,B,63,371,Sign*122-6,Sign*122+6,88,106);
+            }
+        }
+        if(Truck)
+        {
+            Rail(A,B,488,529,-130,130,140,140);
+            Rail(A,B,-3,11,-130,130,115,115);
+        }
+        else Rail(A,B,365,385,-129,129,117,117);
+    };
+    constexpr double Half=LoaderRig::BucketHalfWidth;
+    for(size_t I=0;I<LoaderRig::BucketProfile.size();++I)
+    {
+        const auto P=LoaderRig::OuterBucketPoint(I);
+        Segment(Shell.TransformPosition({P.X,-Half,P.Z}),Shell.TransformPosition({P.X,Half,P.Z}));
+        for(double Y:{-Half,Half})
+        {
+            const auto Q=I+1<LoaderRig::BucketProfile.size()?LoaderRig::OuterBucketPoint(I+1):LoaderRig::Lip;
+            Segment(Shell.TransformPosition({P.X,Y,P.Z}),Shell.TransformPosition({Q.X,Y,Q.Z}));
+        }
+    }
+    const auto Lip=LoaderRig::Lip;
+    Segment(Shell.TransformPosition({Lip.X,-Half,Lip.Z}),Shell.TransformPosition({Lip.X,Half,Lip.Z}));
+    for(double Y:{-LoaderRig::LiftArmAcross,LoaderRig::LiftArmAcross})
+    {
+        auto P=LoaderRig::ArmProfile.back();
+        for(auto Q:LoaderRig::ArmProfile)
+        {
+            Segment(Lift.TransformPosition({P.X,Y,P.Z}),Lift.TransformPosition({Q.X,Y,Q.Z}));
+            P=Q;
+        }
+    }
+    return Gap;
+}
+
+void AMudMachine::ReceiveLoad(const Earthwork::Load& Added,double Wetness)
+{
+    const double Amount=Added.Volume();
+    if(Amount<=0) return;
+    CargoWet=FMath::Lerp(CargoWet,FMath::Clamp(Wetness,0.,1.),Amount/(Cargo.Volume()+Amount));
+    Cargo.Receive(Added);
+}
+
+void AMudMachine::FlushReceivedLoad()
+{
+    if(!bReceivedLoad) return;
+    bReceivedLoad=false;
+    Payload->SetVisibility(true);
+    CargoVisual=Cargo.DominantMaterial();
+    Payload->SetMaterial(0,PaintMaterial(SurfacePaint[static_cast<uint8>(CargoVisual)]));
+    UpdateLoadSurface(Cargo.Volume()/Capacity());
+}
+
+bool AMudMachine::InterceptMaterial(FVector From, FVector& To, FVector& Velocity, Load& Material, bool bReceive, double IncomingWet)
 {
     if (!TipBed || RolledSide != 0 || (bReceive && Material.Volume() <= Epsilon)) return false;
     const FTransform Pose = TipBed->GetComponentTransform();
@@ -1344,7 +1427,7 @@ bool AMudMachine::InterceptMaterial(FVector From, FVector& To, FVector& Velocity
     {
         return bTruck ? 119.0 : FMath::Lerp(62.0, 103.0, FMath::Clamp(X / 365.0, 0.0, 1.0));
     };
-    const double Floor = 8 + (bTruck ? 120 : 100) * FMath::Clamp(Cargo.Volume() / Capacity(), 0.0, 1.0);
+    const double Floor = BedHeightAt(B);
     double HitTime = 2;
     FVector Normal = FVector::ZeroVector;
     bool bFloor = false;
@@ -1371,7 +1454,12 @@ bool AMudMachine::InterceptMaterial(FVector From, FVector& To, FVector& Velocity
     if (bReceive && bFloor && Bed.Angle < 8 && Cargo.Volume() < Capacity() - Epsilon)
     {
         const Load Received = Material.Take(FMath::Max(0.0, Capacity() - Cargo.Volume()));
-        Cargo.Receive(Received);
+        const FVector2D Arrival(FMath::Clamp(Hit.X / Front,.16,.84),FMath::Clamp(Hit.Y / HalfWidth,-.65,.65));
+        BedImpact = FMath::Lerp(BedImpact,Arrival,Received.Volume() / (Cargo.Volume()+Received.Volume()));
+        const double Moisture=IncomingWet>=0?IncomingWet:(Received.DominantMaterial()==Material::Clay?.64:.18);
+        ReceiveLoad(Received,Moisture);
+        SoilTool(Received,Moisture);
+        bReceivedLoad=true;
         // The same cargo drives axle loads, rendering and save/load; no visual-only copies.
     }
     if (bFloor && Material.Volume() > Epsilon)
@@ -1402,8 +1490,8 @@ double AMudMachine::EmptyBucket(double Amount, AMudTerrain& Terrain, const TArra
         if (Kind == EMudMachine::Dozer)
         {
             const FVector2D Across = Horizontal(Tool->GetRightVector()).GetSafeNormal();
-            const FVector2D Forward(Across.Y, -Across.X);
-            const FVector2D Strip = BladeHeapAnchor.IsSet()?Horizontal(BladeHeapAnchor.GetValue()):XY+Forward*.6;
+            const FVector2D Strip=BladeDeposit(Tool->GetComponentTransform(),
+                (Cargo.Volume()+Released.Volume())/Capacity(),CargoWet);
             Terrain.Spread(Strip, Across, {1.76, 0.97}, Released);
             Terrain.ShowSpill(FVector(XY.X, XY.Y, Terrain.Height(XY)), Released.Volume(), Released.DominantMaterial(),
                 GetActorForwardVector(), -BIG_NUMBER, 0.45);
@@ -1412,7 +1500,31 @@ double AMudMachine::EmptyBucket(double Amount, AMudTerrain& Terrain, const TArra
         {
             const FVector PourDirection = TipBed ? -TipBed->GetForwardVector() :
                 (Turret ? Turret->GetForwardVector() : GetActorForwardVector());
-            Terrain.Pour(Point, PourDirection, Kind == EMudMachine::Excavator ? 1.90 : 2.35, Released);
+            const auto* Outlet = TipBed ? TipBed.Get() : (BucketTiltPivot ? BucketTiltPivot.Get() : Tool.Get());
+            const FVector Lip = TipBed ? TipBed->GetComponentTransform().TransformPosition({-12,0,10})*.01 : Point;
+            // A broad sheet at the lip narrows as the bucket empties. Adjacent
+            // portions leave at slightly different speeds and break up in flight.
+            const double Width=Kind==EMudMachine::Excavator?.62:(TipBed?.91:1.04);
+            const double Radius=Width*FMath::Clamp(FMath::Pow((Cargo.Volume()+Released.Volume())/Capacity(),.25)*1.65,.32,1.);
+            const double Phase=Cargo.Volume()*13.;
+            Load Stream=Released;
+            constexpr int32 Lanes=7;
+            double Share[Lanes], Total=0.;
+            for(int32 I=0;I<Lanes;++I)
+            {
+                const double T=I/3.-1.;
+                Share[I]=(1.-T*T*.54)*(1.+.37*FMath::Sin(Phase+I*2.7));
+                Total+=Share[I];
+            }
+            for(int32 I=0;I<Lanes;++I)
+            {
+                const double T=I/3.-1.;
+                const double Across=Radius*(T+.075*FMath::Cos(Phase*.75+I*3.2));
+                const Load Lane=I==Lanes-1?Stream:Stream.Take(Released.Volume()*Share[I]/Total);
+                Terrain.Pour(Lip+Outlet->GetRightVector()*Across,PourDirection,
+                    Kind==EMudMachine::Excavator?1.90:2.35,Lane,CargoWet,
+                    FMath::Sin(Phase*1.35+I*2.13));
+            }
         }
         return Released.Volume();
     }
@@ -1427,10 +1539,12 @@ void AMudMachine::Work(double Dt, double AxisA, double AxisB, AMudTerrain& Terra
         return;
     bBucketObstructed = false;
     const FVector PreviousTip = ToolPoint();
+    const FTransform PreviousArms = BoomPivot ? BoomPivot->GetComponentTransform() : FTransform::Identity;
     const FTransform PreviousBucketPose = Tool->GetComponentTransform();
     const double PreviousAngles[] = {Boom, Stick, Curl, Swing, BucketTilt, Bed.Angle};
     const double PreviousBlade = BladeLift + Blade;
-    const TOptional<FVector> PreviousBladeHeap = BladeHeapAnchor;
+    const FVector2D PreviousBladeHeap=Kind==EMudMachine::Dozer && Cargo.Volume()>Epsilon
+        ? BladeDeposit(Tool->GetComponentTransform(),Cargo.Volume()/Capacity(),CargoWet) : FVector2D::ZeroVector;
     double BladeInput = 0;
     const double DigResistance = Properties(Terrain.Surface(Horizontal(PreviousTip))).DigResistance;
     const double HydraulicScale = 1.0 / (1.0 + MaterialMoved * DigResistance * 0.12 + Cargo.Mass() * 0.015);
@@ -1610,8 +1724,10 @@ void AMudMachine::Work(double Dt, double AxisA, double AxisB, AMudTerrain& Terra
         bool Blocked = false;
         for (auto* Receiver : Fleet)
         {
-            if (Receiver == this || !Receiver->TipBed) continue;
-            for (const double Side : {-145.0, 145.0})
+            if (Receiver == this || !Receiver->TipBed || FVector2D::DistSquared(Position,Receiver->Position)>121) continue;
+            const double Gap=Receiver->LoaderRimClearance(Candidate,BoomPivot->GetComponentTransform());
+            Blocked |= Gap<2 && Gap<Receiver->LoaderRimClearance(PreviousBucketPose,PreviousArms)-.001;
+            for (const double Side : {-LoaderRig::BucketHalfWidth, LoaderRig::BucketHalfWidth})
                 for (std::size_t I = 0; I < LoaderRig::BucketProfile.size(); ++I)
                 {
                     const auto P = LoaderRig::OuterBucketPoint(I);
@@ -1668,7 +1784,8 @@ void AMudMachine::Work(double Dt, double AxisA, double AxisB, AMudTerrain& Terra
         if (bCanTip)
         {
             WorkedMaterial = Cargo.DominantMaterial();
-            Moved = EmptyBucket(Dt * (Kind == EMudMachine::Excavator ? 4.8 : 8.0), Terrain, Fleet);
+            const double Rate=TipBed?4.6:(Kind==EMudMachine::Loader?3.6:(Kind==EMudMachine::Excavator?3.2:8.));
+            Moved = EmptyBucket(Dt * Rate, Terrain, Fleet);
         }
         if (Cargo.Volume() < Epsilon)
         {
@@ -1733,7 +1850,7 @@ void AMudMachine::Work(double Dt, double AxisA, double AxisB, AMudTerrain& Terra
                 const Load Cut = Terrain.CutPass(XY, Across, FVector2D(BucketHalfWidthCm / 100 + 0.25, 0.60),
                     Amount, Floor, {AcrossSlope, 0}, true);
                 Moved = Cut.Volume();
-                Cargo.Receive(Cut);
+                ReceiveLoad(Cut,Terrain.Wetness(XY));
                 SpillVolume = Moved;
                 WorkedMaterial = Cut.DominantMaterial();
                 SpillDirection = FVector(-Forward.X, -Forward.Y, 0);
@@ -1754,7 +1871,7 @@ void AMudMachine::Work(double Dt, double AxisA, double AxisB, AMudTerrain& Terra
             Across, FVector2D(1.41, 0.50), Amount, {AcrossSlope, 0});
         const double Displaced = Cut.Volume();
         const Material CutMaterial = Cut.DominantMaterial();
-        Cargo.Receive(Cut.Take(Free));
+        ReceiveLoad(Cut.Take(Free),Terrain.Wetness(XY));
         if (Cut.Volume() > Epsilon)
         {
             const Load Left = Cut.Take(Cut.Volume() * 0.5);
@@ -1772,8 +1889,7 @@ void AMudMachine::Work(double Dt, double AxisA, double AxisB, AMudTerrain& Terra
         const FVector2D Forward(Across.Y, -Across.X);
         if (Cargo.Volume() > Epsilon && (Speed < -0.12 || Clearance > 0.20))
         {
-            const FVector2D Heap = PreviousBladeHeap.IsSet()
-                ? Horizontal(PreviousBladeHeap.GetValue()) : Horizontal(PreviousTip) + Forward * 0.61;
+            const FVector2D Heap = PreviousBladeHeap;
             const auto Released = Cargo.Take(Cargo.Volume());
             WorkedMaterial = Released.DominantMaterial();
             const double Size = FMath::Sqrt(FMath::Clamp(Released.Volume() / Capacity(), 0.0, 1.0));
@@ -1816,7 +1932,7 @@ void AMudMachine::Work(double Dt, double AxisA, double AxisB, AMudTerrain& Terra
                 Moved = Cut.Volume();
                 WorkedMaterial = Cut.DominantMaterial();
                 const Load Held = Cut.Take(Capacity() - Cargo.Volume());
-                Cargo.Receive(Held);
+                ReceiveLoad(Held,Terrain.Wetness(XY));
                 if (Cut.Volume() > Epsilon)
                 {
                     // Material spills to both sides. Turning and crossfall move the larger share to one wing.
@@ -1851,6 +1967,22 @@ void AMudMachine::Work(double Dt, double AxisA, double AxisB, AMudTerrain& Terra
     if (SpillVolume > Epsilon)
         Terrain.ShowSpill(FVector(Point.X, Point.Y, FMath::Max(Ground, Point.Z)), SpillVolume,
             WorkedMaterial, SpillDirection);
+    if(Moved>Epsilon)
+    {
+        if(bBucketGround && !TipBed)
+            Terrain.ContactSpray(XY,Horizontal(Tool->GetForwardVector()),FMath::Abs(Speed)+(Point-PreviousTip).Size()/Dt,0,Moved*5.);
+        const double Wet=bBucketGround&&!TipBed ? FMath::Max(Terrain.Wetness(XY),
+            FMath::Clamp(Terrain.WaterDepth(XY)*5.,0.,1.)) :
+            FMath::Max(Finish[MachineFinish::Implement].Wet,WorkedMaterial==Material::Clay?.64:.12);
+        Load Throughput;
+        Throughput.Add(WorkedMaterial,Moved);
+        SoilTool(Throughput,Wet);
+    }
+    else if(!TipBed && Clearance<.025 && (FMath::Abs(Speed)>.08 || JointMotion>.01))
+    {
+        const double WaterLevel=FMath::Clamp(Terrain.WaterDepth(XY)*4.,0.,1.);
+        Finish[MachineFinish::Implement].Contact(Terrain.Surface(XY),Terrain.Wetness(XY),Dt*.46,WaterLevel);
+    }
     LastWorkVolume=Moved;
     MaterialMoved = FMath::Max(Moved / Dt, MaterialMoved - 5 * Dt);
     if (Moved > Epsilon)
@@ -1890,35 +2022,34 @@ void AMudMachine::UpdateLoaderLinkage()
 
 void AMudMachine::UpdateBladeHeap(const AMudTerrain& Terrain, double Fraction)
 {
-    if (Cargo.Volume() <= 0.02)
+    if (Cargo.Volume() <= Epsilon)
     {
         BladeHeapAnchor.Reset();
         return;
     }
-
-    const double Spread = FMath::Sqrt(Fraction);
-    const FVector2D Tip = Horizontal(ToolPoint());
-    const double Wet = Terrain.Wetness(Tip);
-    const double Length = FMath::Lerp(0.48, 2.31, Spread) * (1.0 - Wet * 0.15);
-    const double Width = FMath::Lerp(0.83, 3.32, Spread);
-    const double Relief = FMath::Lerp(0.10, 1.08, Spread) * (1.0 + Wet * 0.12);
-    const FRotator Rotation(0, Heading+BladeYaw, 0);
-    const FVector2D Forward = Horizontal(Rotation.Vector());
-    const FVector2D Across(-Forward.Y, Forward.X);
-    const FVector2D XY = Tip + Forward * (Length * 0.5 - 0.14);
-    const FVector Anchor(XY.X, XY.Y, Terrain.MeshHeight(XY));
-    // The bank follows the cutting edge every pose. Rebuild the ground contact only after visible movement.
-    Payload->SetWorldLocationAndRotation(Anchor * 100, Rotation);
-    if (BladeHeapAnchor.IsSet() && FVector::DistSquared(Anchor, BladeHeapAnchor.GetValue()) < FMath::Square(0.035) &&
-        FMath::Abs(FMath::FindDeltaAngleDegrees(BladeHeapHeading, Heading+BladeYaw)) < 1.1 &&
-        FMath::Abs(BladeFlowTravel - RenderedBladeTravel) < 0.035 &&
-        FMath::Abs(Fraction - BladeHeapFraction) < 0.009)
-        return;
-    BladeHeapAnchor = Anchor;
-    BladeHeapHeading = Heading+BladeYaw;
-    BladeHeapFraction = Fraction;
-    RenderedBladeTravel = BladeFlowTravel;
-
+    const FTransform Pose=Tool->GetComponentTransform();
+    const double Spread=FMath::Pow(Fraction,1./3.);
+    const FVector2D Tip=Horizontal(ToolPoint());
+    const double Wet=FMath::Max(Terrain.Wetness(Tip),CargoWet);
+    const double Length=(.14+3.92*Spread)*(1.-Wet*.10);
+    const double Width=.25+3.15*Spread;
+    const FVector2D Across=Horizontal(Tool->GetRightVector()).GetSafeNormal();
+    const FVector2D Forward(Across.Y,-Across.X);
+    const double Bias=FMath::Clamp(BladeYaw/25.*.14+BucketTilt/DozerRig::MaxTilt*.16,-.3,.3);
+    const FVector2D XY=Tip+Forward*(Length*.40)+Across*(Width*.15*Bias);
+    const FVector Anchor(XY.X,XY.Y,Terrain.MeshHeight(XY));
+    const FRotator Rotation=FVector(Forward,0).Rotation();
+    if(BladeHeapAnchor.IsSet() && RenderedBladePose.Equals(Pose,.0001) &&
+        FVector::DistSquared(Anchor,BladeHeapAnchor.GetValue())<.000001 &&
+        FMath::Abs(Fraction-BladeHeapFraction)<1.e-6 &&
+        FMath::Abs(BladeFlowTravel-RenderedBladeTravel)<.003 && RenderedWet>=0 &&
+        FMath::Abs(Wet-RenderedWet)<.02) return;
+    Payload->SetWorldLocationAndRotation(Anchor*100,Rotation);
+    RenderedBladePose=Pose;
+    RenderedWet=Wet;
+    BladeHeapAnchor=Anchor;
+    BladeHeapFraction=Fraction;
+    RenderedBladeTravel=BladeFlowTravel;
     const double Flow = BladeFlowTravel;
     TArray<FVector> Vertices, Normals;
     TArray<FVector2D> UV;
@@ -1926,18 +2057,13 @@ void AMudMachine::UpdateBladeHeap(const AMudTerrain& Terrain, double Fraction)
     Vertices.Reserve(Count);
     Normals.Reserve(Count);
     UV.Reserve(Count);
-    const auto OutsideBlade=[&](FVector Local)
-    {
-        FVector World=Payload->GetComponentTransform().TransformPosition(Local);
-        FVector BladeLocal=Tool->GetComponentTransform().InverseTransformPosition(World);
-        if(FMath::Abs(BladeLocal.Y)<DozerRig::HalfBlade&&BladeLocal.Z>=DozerRig::Profile.front().Z&&BladeLocal.Z<=DozerRig::Profile.back().Z)
-        {
-            BladeLocal.X=FMath::Max(BladeLocal.X,DozerRig::FaceX(BladeLocal.Z,BladeLocal.Y)+4.0);
-            World=Tool->GetComponentTransform().TransformPosition(BladeLocal);
-            World.Z=FMath::Max(World.Z,Terrain.Height({World.X/100,World.Y/100})*100-2);
-        }
-        return Payload->GetComponentTransform().InverseTransformPosition(World);
-    };
+    TArray<double> Weights;
+    TArray<FLinearColor> Colors;
+    TArray<FProcMeshTangent> Tangents;
+    TArray<int32> Indices;
+    const bool Create=Payload->GetProcMeshSection(0)==nullptr;
+    double Integral=0;
+    const FTransform Local=Payload->GetComponentTransform().Inverse();
     for (int32 Row = 0; Row < BladeHeapRows; ++Row)
     {
         const double V = static_cast<double>(Row) / (BladeHeapRows - 1);
@@ -1946,18 +2072,44 @@ void AMudMachine::UpdateBladeHeap(const AMudTerrain& Terrain, double Fraction)
         for (int32 Column = 0; Column < BladeHeapColumns; ++Column)
         {
             const double U = static_cast<double>(Column) / (BladeHeapColumns - 1);
-            const double X = (U - 0.5) * Length + BladeWingOffset(Y * 100.0) * 0.01 * (1.0 - U);
-            const double Ground = Terrain.MeshHeight(XY + Forward * X + Across * Y);
-            const double Shoulder = 1.0 - FMath::SmoothStep(0.37, 1.0 - U * 0.16, FMath::Abs(Side));
-            const double Crest = FMath::Lerp(0.75, 1.0, FMath::SmoothStep(0.0, 0.23, U))
-                * (1.0 - FMath::SmoothStep(0.23, 1.0 - Side * Side * 0.20, U));
-            const double MovingX = X - Flow * 0.56;
-            const double Fold = FMath::PerlinNoise2D(FVector2D(MovingX * 1.8, Y * 1.6 + 1.2));
-            const double Ripples = FMath::PerlinNoise2D(FVector2D(MovingX * 3.6, Y * 3.1 - 4.1));
-            const double Height = Relief * Shoulder * Crest * (0.94 + Fold * 0.15 + Ripples * 0.045);
-            Vertices.Add(OutsideBlade({X*100,Y*100,(Ground-Anchor.Z+Height)*100-2}));
+            // Use each cutting station, including the curled wings, in the real
+            // tilted blade frame. The first column closes down to the ground.
+            const auto E=DozerRig::Edge(Y*100);
+            const FVector Lip=Pose.TransformPosition(FVector(E.X,E.Y,E.Z))*.01;
+            const double Toe=1.-.33*FMath::Pow(FMath::Abs(Side),2.6)+
+                .045*FMath::PerlinNoise2D({Y*2.7,Flow*.37})+Bias*Side*.16;
+            const FVector2D Base=Horizontal(Lip)+Forward*(.018+U*Length*Toe);
+            const double Ground=Terrain.MeshHeight(Base);
+            const double Shoulder=(1.-FMath::SmoothStep(.55,1.,FMath::Abs(Side)))*(1.+Side*Bias);
+            const double Crest=FMath::SmoothStep(0.,.065,U)*(1.-FMath::SmoothStep(.36,1.,U));
+            const double MovingX=U*Length-Flow*.56;
+            const double Fold=FMath::PerlinNoise2D({MovingX*1.8,Y*1.6+1.2});
+            const double Texture=FMath::PerlinNoise2D({MovingX*4.6,Y*4.1-4.1});
+            const double Contact=FMath::Clamp(1.-(Lip.Z-Ground)*1.75,.28,1.15);
+            Weights.Add(Shoulder*Crest*Contact*(1.+Fold*.17+Texture*(.06+.05*Wet)));
+            Vertices.Add(FVector(Base,Ground-.009));
+            Colors.Emplace(Wet,0,0,1);
+            if(Column && Row)
+            {
+                const int32 I=Row*BladeHeapColumns+Column, J=I-BladeHeapColumns;
+                if(Create) Indices.Append({J-1,I-1,J,J,I-1,I});
+                const auto Wedge=[&](int32 A,int32 B,int32 C)
+                {
+                    return FMath::Abs(((Vertices[B]-Vertices[A])^(Vertices[C]-Vertices[A])).Z)*
+                        (Weights[A]+Weights[B]+Weights[C])/6.;
+                };
+                Integral+=Wedge(J-1,I-1,J)+Wedge(J,I-1,I);
+            }
             UV.Emplace(MovingX * 0.65, Y * 0.65);
         }
+    }
+    const double Relief=Cargo.Volume()/FMath::Max(Integral,1.e-8);
+    for(int32 I=0;I<Count;++I)
+    {
+        FVector P=Vertices[I]+FVector(0,0,Relief*Weights[I]);
+        FVector BladePoint=Pose.InverseTransformPosition(P*100);
+        BladePoint.X=FMath::Max(BladePoint.X,DozerRig::FaceX(BladePoint.Z,BladePoint.Y)+2.);
+        Vertices[I]=Local.TransformPosition(Pose.TransformPosition(BladePoint));
     }
     for (int32 Y = 0; Y < BladeHeapRows; ++Y)
     {
@@ -1969,9 +2121,11 @@ void AMudMachine::UpdateBladeHeap(const AMudTerrain& Terrain, double Fraction)
             const FVector Lateral = Vertices[FMath::Min(Y + 1, BladeHeapRows - 1) * BladeHeapColumns + X] -
                 Vertices[FMath::Max(0, Y - 1) * BladeHeapColumns + X];
             Normals.Add(FVector::CrossProduct(Along, Lateral).GetSafeNormal());
+            Tangents.Emplace(Along.GetSafeNormal(),false);
         }
     }
-    Payload->UpdateMeshSection_LinearColor(0, Vertices, Normals, UV, {}, {}, {}, {}, {}, false);
+    if(Create) Payload->CreateMeshSection_LinearColor(0,Vertices,Indices,Normals,UV,Colors,Tangents,false,false);
+    else Payload->UpdateMeshSection_LinearColor(0,Vertices,Normals,UV,Colors,Tangents,false);
     if (!BladeClods)
         return;
 
@@ -1993,7 +2147,7 @@ void AMudMachine::UpdateBladeHeap(const AMudTerrain& Terrain, double Fraction)
             FMath::Clamp(GridY - Y, 0.0, 1.0));
         const double Envelope = FMath::SmoothStep(0.02, 0.14, U) * (1.0 - FMath::SmoothStep(0.75, 0.99, U))
             * (1.0 - FMath::SmoothStep(0.27, 0.48, FMath::Abs(V - 0.5)));
-        const double Size = FMath::Max(0.001, (0.035 + (I % 5) * 0.012) * FMath::Sqrt(Spread) * Envelope);
+        const double Size = FMath::Max(0.001, (0.023 + (I % 5) * 0.009) * (1.+Wet*.5) * FMath::Sqrt(Spread) * Envelope);
         const double Roll = FMath::Fmod(Flow * (186.0 + 12.0 * I) + I * 93.0, 360.0);
         Pieces.Emplace(FRotator(-Roll, I * 29.0, Lane * 36.0), Surface + FVector(0, 0, Size * 12.0), FVector(Size));
     }
@@ -2086,6 +2240,23 @@ void AMudMachine::UpdatePose(const AMudTerrain& Terrain)
         // Rotate the load frame about the pin while keeping its existing local attachments.
         RearFrame->SetRelativeLocationAndRotation(Joint - Bend.RotateVector(Joint), Bend);
     }
+    // Articulated frames and tandem axles already carry the average pitch and sink.
+    // Resolve only the remaining travel at each individual wheel, from its nominal height.
+    if (!bTracked && RolledSide == 0)
+    {
+        for (const auto& Wheel : Wheels)
+        {
+            auto* Axle = Wheel.Knuckle ? Wheel.Knuckle : Wheel.Hub;
+            FVector Local = Axle->GetRelativeLocation();
+            Local.Z = Wheel.RadiusM * 100;
+            const FVector World = Axle->GetAttachParent()->GetComponentTransform().TransformPosition(Local) / 100;
+            const FVector2D Patch = Horizontal(World);
+            const double Sink = Wheel.Soil.Initialized ? Wheel.Soil.Sink : Terrain.ContactSink(Patch, false, LoadFraction);
+            const double Travel = Terrain.Height(Patch) - Sink + Wheel.RadiusM - World.Z;
+            Local.Z += FMath::Clamp(Travel * 100, -9., 4.);
+            Axle->SetRelativeLocation(Local);
+        }
+    }
     if (Kind == EMudMachine::Excavator)
     {
         Turret->SetRelativeRotation(FRotator(0, Swing, 0));
@@ -2130,46 +2301,53 @@ void AMudMachine::UpdatePose(const AMudTerrain& Terrain)
             continue;
         const FVector Direction = Span / Length;
         const FRotator Rotation = FRotationMatrix::MakeFromZ(Direction).Rotator();
-        const double BarrelLength = FMath::Min(Link.LengthCm, Length * 0.93);
+        const double BarrelLength = Link.LengthCm;
         const FVector Join = BasePin + Direction * BarrelLength;
-        const double RodOffset = BarrelLength * 0.89;
+        const double Stroke=(Length-BarrelLength)/(Link.Sleeves.Num()+1);
+        for(int32 I=0;I<Link.Sleeves.Num();++I)
+        {
+            const double Width=Link.DiameterM*(.91-.093*I);
+            const double Start=BarrelLength*.94+I*Stroke;
+            const double End=BarrelLength+(I+1)*Stroke;
+            Link.Sleeves[I]->SetWorldLocationAndRotation(BasePin+Direction*((Start+End)*.5),Rotation);
+            Link.Sleeves[I]->SetRelativeScale3D({Width,Width,(End-Start)/100});
+        }
+        const double RodOffset = BarrelLength*.94+Link.Sleeves.Num()*Stroke;
         const FVector RodStart = BasePin + Direction * RodOffset;
         Link.Housing->SetWorldLocationAndRotation((BasePin + Join) * 0.5, Rotation);
         Link.Housing->SetRelativeScale3D({Link.DiameterM, Link.DiameterM, BarrelLength / 100.0});
         Link.Rod->SetWorldLocationAndRotation((RodStart + RodPin) * 0.5, Rotation);
-        const double RodDiameter = Link.DiameterM * 0.56;
+        const double RodDiameter = Link.DiameterM * (Link.Sleeves.IsEmpty()?.56:.49);
         Link.Rod->SetRelativeScale3D({RodDiameter, RodDiameter, (Length - RodOffset) / 100.0});
     }
-    UMeshComponent* Surface = CargoSurface ? static_cast<UMeshComponent*>(CargoSurface) : Payload.Get();
-    Surface->SetVisibility(Cargo.Volume() > 0.02, true);
-    const double Fraction = FMath::Clamp(Cargo.Volume() / Capacity(), 0.0, 1.0);
-    if (Cargo.Volume() > Epsilon && CargoVisual != Cargo.DominantMaterial())
+    const double Volume = Cargo.Volume();
+    const double Fraction = FMath::Clamp(Volume / Capacity(), 0.0, 1.0);
+    if (Payload->IsVisible() != (Volume > Epsilon)) Payload->SetVisibility(Volume > Epsilon, true);
+    if (Volume > Epsilon && CargoVisual != Cargo.DominantMaterial())
     {
         CargoVisual = Cargo.DominantMaterial();
         const auto Index = static_cast<uint8>(CargoVisual);
-        Surface->SetMaterial(0, PaintMaterial(CargoSurface ? SurfacePaint[Index] : CargoPaint[Index]));
-        if (BladeClods)
-            BladeClods->SetMaterial(0, Surface->GetMaterial(0));
+        Payload->SetMaterial(0, PaintMaterial(SurfacePaint[Index]));
+        if (BladeClods) BladeClods->SetMaterial(0, PaintMaterial(CargoPaint[Index]));
+        RenderedWet = -1;
     }
-    if (TipBed)
-    {
-        const bool bTruck = Kind == EMudMachine::Truck;
-        const double Span = FMath::Lerp(0.44, 1.0, FMath::Pow(Fraction, 0.45));
-        Surface->SetRelativeScale3D(FVector((bTruck ? 4.68 : 3.60) * Span, (bTruck ? 2.24 : 2.10) * Span,
-            FMath::Lerp(0.06, bTruck ? 1.66 : 1.42, FMath::Pow(Fraction, 0.8))));
-    }
-    if (Kind == EMudMachine::Excavator || Kind == EMudMachine::Loader)
-    {
-        const FVector Span = Kind == EMudMachine::Loader ? FVector(1.00, 2.65, 0.92) :
-            ExcavatorPayloadSize;
-        const double Footprint = FMath::Lerp(0.45, 1.0, FMath::Pow(Fraction, 0.45));
-        Surface->SetRelativeScale3D(Span * FVector(Footprint, Footprint, FMath::Lerp(0.08, 1.0, FMath::Pow(Fraction, 0.8))));
-    }
-    if (Kind == EMudMachine::Dozer)
-        UpdateBladeHeap(Terrain, Fraction);
+    if (Kind == EMudMachine::Dozer) UpdateBladeHeap(Terrain, Fraction);
+    else if (Volume > Epsilon) UpdateLoadSurface(Fraction);
     else
-        UpdateCargoGrains(*Surface, Fraction);
-    for(auto& Track:Tracks)UpdateTrack(Track,&Terrain);
+    {
+        if (RenderedCargo.Volume() > Epsilon)
+            for (auto* Grains : CargoGrains) if (Grains) Grains->SetVisibility(false);
+        RenderedCargo = {};
+        BedImpact = FVector2D(.5,0);
+        CargoWet = 0;
+    }
+    if(!bDeferTrackVisuals) FlushTrackVisuals(Terrain);
+}
+
+void AMudMachine::FlushTrackVisuals(const AMudTerrain& Terrain)
+{
+    bDeferTrackVisuals=false;
+    for(auto& Track:Tracks) UpdateTrack(Track,&Terrain);
 }
 
 FString AMudMachine::ToolDescription() const

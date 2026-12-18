@@ -5,6 +5,7 @@
 #include "Components/HierarchicalInstancedStaticMeshComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
+#include "Components/TextRenderComponent.h"
 #include "Dom/JsonObject.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/Texture2D.h"
@@ -46,10 +47,8 @@ FLinearColor GroundMasks(Material Type, double Moisture, double SlopeUp, FVector
     const double Growth = bUndisturbed ? FMath::SmoothStep(0.20, 0.73, Patch)
         * FMath::SmoothStep(0.66, 0.94, SlopeUp) * (1.0 - Wet) : 0.0;
     const double Aggregate = Type == Material::Gravel ? 1.0 : 0.0;
-    const double Tone = 0.52 + 0.16 * FMath::PerlinNoise2D(XY * 0.036)
-        + 0.06 * FMath::PerlinNoise2D(XY * 0.11);
-    // Ground material decodes cover, aggregate, patch tone and moisture from RGBA.
-    return FLinearColor(Growth, Aggregate, FMath::Clamp(Tone, 0.0, 1.0), Wet);
+    // RGBA = vegetation, gravel, track wear (set per cell below), moisture.
+    return FLinearColor(Growth, Aggregate, 0, Wet);
 }
 
 UMaterialInterface* GeneratedMaterial(const TCHAR* Name)
@@ -63,6 +62,7 @@ AMudTerrain::AMudTerrain()
     RootComponent = CreateDefaultSubobject<USceneComponent>(TEXT("TerrainRoot"));
     Trunks = CreateDefaultSubobject<UHierarchicalInstancedStaticMeshComponent>(TEXT("Trunks"));
     Crowns = CreateDefaultSubobject<UHierarchicalInstancedStaticMeshComponent>(TEXT("Crowns"));
+    Spruces = CreateDefaultSubobject<UHierarchicalInstancedStaticMeshComponent>(TEXT("Spruces"));
     Meadow = CreateDefaultSubobject<UHierarchicalInstancedStaticMeshComponent>(TEXT("Meadow"));
     Meadow->SetupAttachment(RootComponent);
     Meadow->SetCollisionEnabled(ECollisionEnabled::NoCollision);
@@ -91,7 +91,7 @@ AMudTerrain::AMudTerrain()
         Pieces->SetCullDistances(2000, 3200);
         GroundRubble.Add(Pieces);
     }
-    for (auto* Instances : { Trunks.Get(), Crowns.Get() })
+    for (auto* Instances : { Trunks.Get(), Crowns.Get(), Spruces.Get() })
     {
         Instances->SetupAttachment(RootComponent);
         Instances->SetCollisionEnabled(ECollisionEnabled::NoCollision);
@@ -150,7 +150,12 @@ bool AMudTerrain::Initialize()
         Original[Cell] = FMath::Lerp(Minimum, Maximum, Readings[Cell] / 65535.0);
     Heights = Original;
     UE_LOG(LogTemp,Display,TEXT("World data loaded: %s, %d x %d samples from %s"),*WorldId,Samples,Samples,*Folder);
-    SurfaceHalfSamples.Reset();
+    SurfacePages.SetNum(128*128);
+    for(auto& Page:SurfacePages) Page.Tag=INDEX_NONE;
+    WorkPads.Reset();
+    const TArray<TSharedPtr<FJsonValue>>* Pads=nullptr;
+    if(Data->TryGetArrayField(TEXT("buildSites"),Pads))
+        for(const auto& Pad:*Pads) WorkPads.Add(ReadXY(*Pad->AsObject()));
     SoilFlow.Reset(Samples);
     Start = ReadPosition(*Data->GetObjectField(TEXT("start")));
     Goal = ReadPosition(*Data->GetObjectField(TEXT("goal")));
@@ -187,15 +192,18 @@ bool AMudTerrain::Initialize()
         if(RX<=0||RY<=0||Depth<0||Depth>256)return false;
         Geology.Add({ReadXY(R),FVector2D(RX,RY),Type,Depth});
     }
-    BoulderMesh->SetStaticMesh(LoadObject<UStaticMesh>(nullptr,TEXT("/Engine/BasicShapes/Sphere.Sphere")));
-    BoulderMesh->SetMaterial(0,GeneratedMaterial(TEXT("LooseRock")));
+    auto* Stone = LoadObject<UStaticMesh>(nullptr,TEXT("/Game/Generated/ValleyBoulder.ValleyBoulder"));
+    if (!Stone) return false;
+    BoulderMesh->SetStaticMesh(Stone);
+    BoulderMesh->SetMaterial(0,GeneratedMaterial(TEXT("Fieldstone")));
     const TArray<TSharedPtr<FJsonValue>>* Rocks;
     if(Data->TryGetArrayField(TEXT("boulders"),Rocks))for(const auto& V:*Rocks)
     {
         const auto& R=*V->AsObject();const FVector2D P=ReadXY(R);const double Radius=R.GetNumberField(TEXT("radius"));
-        BoulderTiles.Add(TileIndex(P.X,P.Y),Boulders.Add({P,Radius}));
-        BoulderMesh->AddInstance(FTransform(FRotator(11,FMath::Fmod(P.X*17+P.Y*13,360),17),
-            FVector(P.X,P.Y,Height(P)+Radius*.35)*100,FVector(Radius*2,Radius*1.65,Radius*1.4)));
+        const double Base=Height(P);
+        BoulderTiles.Add(TileIndex(P.X,P.Y),Boulders.Add({P,Radius,Base}));
+        BoulderMesh->AddInstance(FTransform(FRotator(0,FMath::Fmod(P.X*17+P.Y*13,360),0),
+            FVector(P.X,P.Y,Base+Radius*.18)*100,FVector(Radius*2,Radius*1.94,Radius*1.76)));
     }
     for (const auto& Value : RiverData.GetArrayField(TEXT("fords")))
         Fords.Add(ReadXY(*Value->AsObject()));
@@ -208,7 +216,14 @@ bool AMudTerrain::Initialize()
         for (const auto& Value : (*CreekData)->GetArrayField(TEXT("centerline")))
         {
             const auto& Point = *Value->AsObject();
-            Creek.Add({ ReadXY(Point), Point.GetNumberField(TEXT("z")), Point.GetNumberField(TEXT("width")) });
+            const FVector2D XY=ReadXY(Point);
+            // Legacy profiles were authored before the terrain slope limiter. Only
+            // constrain the original profile once, never raise the water with fill.
+            double Depth=.9;
+            Point.TryGetNumberField(TEXT("depth"),Depth);
+            double Level=FMath::Min(Point.GetNumberField(TEXT("z")),Height(XY)+Depth);
+            if(!Creek.IsEmpty()) Level=FMath::Min(Level,Creek.Last().Z);
+            Creek.Add({XY,Level,Point.GetNumberField(TEXT("width"))});
         }
         if (Creek.Num() < 2 || Creek.Last().XY.X <= Creek[0].XY.X)
             return false;
@@ -219,13 +234,15 @@ bool AMudTerrain::Initialize()
     if (!GroundMaterial)
         return false;
 
-    Trunks->SetStaticMesh(LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cylinder.Cylinder")));
-    auto* CanopyMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Generated/PineCanopy.PineCanopy"));
-    CrownInstancesPerTree = CanopyMesh ? 1 : CrownTiers;
-    Crowns->SetStaticMesh(CanopyMesh ? CanopyMesh : LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cone.Cone")));
+    TrunkCollider=LoadObject<UStaticMesh>(nullptr,TEXT("/Engine/BasicShapes/Cylinder.Cylinder"));
+    Trunks->SetStaticMesh(LoadObject<UStaticMesh>(nullptr,TEXT("/Game/Generated/ValleyTrunk.ValleyTrunk")));
+    Crowns->SetStaticMesh(LoadObject<UStaticMesh>(nullptr,TEXT("/Game/Generated/PineCanopy.PineCanopy")));
+    Spruces->SetStaticMesh(LoadObject<UStaticMesh>(nullptr,TEXT("/Game/Generated/SpruceCanopy.SpruceCanopy")));
+    if(!TrunkCollider||!Trunks->GetStaticMesh()||!Crowns->GetStaticMesh()||!Spruces->GetStaticMesh()) return false;
     Trunks->SetMaterial(0, GeneratedMaterial(TEXT("Bark")));
     Crowns->SetMaterial(0, GeneratedMaterial(TEXT("Pine")));
-    TArray<FTransform> TrunkTransforms, CrownTransforms;
+    Spruces->SetMaterial(0,Crowns->GetMaterial(0));
+    TArray<FTransform> TrunkTransforms, CrownTransforms, SpruceTransforms;
     FRandomStream TreeVariation(Seed ^ 0x50494e45);
     for (const auto& Value : Data->GetArrayField(TEXT("trees")))
     {
@@ -241,35 +258,33 @@ bool AMudTerrain::Initialize()
         Entry.Trunk = FTransform(FRotator::ZeroRotator, Position + FVector(0,0,Entry.Root.Height*50),
             FVector(Entry.Root.Diameter,Entry.Root.Diameter,Entry.Root.Height));
         const double Bearing = FMath::Fmod(Entry.XY.X * 11 + Entry.XY.Y * 13, 360.0);
-        if (CanopyMesh)
-        {
-            const double Width = TreeVariation.FRandRange(0.70, 1.21);
-            const double HeightScale = TreeVariation.FRandRange(0.78, 1.17);
-            Entry.Crown[0] = FTransform(FRotator(0, Bearing, 0), Position,
-                FVector(Width, Width * TreeVariation.FRandRange(0.85, 1.13), HeightScale) * Scale);
-            CrownTransforms.Add(Entry.Crown[0]);
-        }
-        else
-        {
-            const FVector Lean = FRotator(0, Bearing, 0).Vector() * 36.0;
-            for (int32 Tier = 0; Tier < CrownInstancesPerTree; ++Tier)
-            {
-                const double Height = 368 + Tier * 151;
-                const double Width = 4.05 - Tier * 0.93;
-                Entry.Crown[Tier] = FTransform(FRotator(3.5, Bearing + Tier * 39, -2.0),
-                    Position + (FVector(0, 0, Height) + Lean * (0.2 + 0.38 * Tier)) * Scale,
-                    FVector(Width, Width * 0.90, 3.63 - Tier * 0.44) * Scale);
-                CrownTransforms.Add(Entry.Crown[Tier]);
-            }
-        }
+        // Keep the save ID in world order. Instance indices are local to each species.
+        Entry.bSpruce=TreeVariation.FRand()+.32*FMath::PerlinNoise2D(Entry.XY*.021)>.53;
+        auto& Group=Entry.bSpruce ? SpruceTransforms : CrownTransforms;
+        const double Width=Entry.Root.Height*.107*TreeVariation.FRandRange(.76,1.14);
+        Entry.Crown=FTransform(FRotator(0,Bearing,0),Position,
+            FVector(Width,Width*TreeVariation.FRandRange(.83,1.13),Entry.Root.Height/9.02));
+        Entry.CrownIndex=Group.Add(Entry.Crown);
         TreeTiles.Add(TileIndex(Entry.XY.X, Entry.XY.Y), Trees.Add(Entry));
         TrunkTransforms.Add(Entry.Trunk);
     }
     Trunks->AddInstances(TrunkTransforms, false, false, false);
     Crowns->AddInstances(CrownTransforms, false, false, false);
+    Spruces->AddInstances(SpruceTransforms, false, false, false);
     bSoilLab = FParse::Param(FCommandLine::Get(), TEXT("MudSoilLab"));
     if(bSoilLab)WorldId+=TEXT("-soil-lab");
     if (bSoilLab) InitializeSoilLab();
+    else
+    {
+        SettledBed=Original;
+        for(const auto& P:Piles)
+        {
+            const int32 Radius=FMath::CeilToInt(P.Radius)+1;
+            for(int32 Y=FMath::Max(0,int32(P.Center.Y)-Radius);Y<=FMath::Min(Samples-1,int32(P.Center.Y)+Radius);++Y)
+                for(int32 X=FMath::Max(0,int32(P.Center.X)-Radius);X<=FMath::Min(Samples-1,int32(P.Center.X)+Radius);++X)
+                    SettledBed[Index(X,Y)]-=FMath::Max(0.,P.Height*(1.-FVector2D::Distance(FVector2D(X,Y),P.Center)/P.Radius));
+        }
+    }
     BuildGroundCover();
     auto* ClumpMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Generated/SpoilClump.SpoilClump"));
     auto* FallingMesh = ClumpMesh ? ClumpMesh :
@@ -297,6 +312,7 @@ bool AMudTerrain::Initialize()
         BuildTile(Id, 4);
     BuildWater();
     BuildMarkers();
+    if(!bSoilLab) BuildHorizon();
     return true;
 }
 
@@ -317,11 +333,20 @@ double AMudTerrain::SurfaceSample(int32 X, int32 Y) const
     const int32 FineSize = (Samples-1)*R+1;
     X = FMath::Clamp(X, 0, FineSize-1); Y = FMath::Clamp(Y, 0, FineSize-1);
     if ((X % R) == 0 && (Y % R) == 0) return Heights[Index(X/R,Y/R)];
-    const int32 Key = Y * FineSize + X;
-    if (const float* Cached = SurfaceHalfSamples.Find(Key)) return *Cached;
+    const int32 PX=X>>4, PY=Y>>4, Key=PY*1024+PX;
+    auto& Page=SurfacePages[(PY&127)*128+(PX&127)];
+    if(Page.Tag!=Key)
+    {
+        Page.Tag=Key;
+        FMemory::Memzero(Page.Valid);
+    }
+    float& Cached=Page.Values[(Y&15)*16+(X&15)];
+    const uint16 Bit=uint16(1u<<(X&15));
+    if(Page.Valid[Y&15]&Bit) return Cached;
+    Page.Valid[Y&15]|=Bit;
     const float Value = TerrainSurface::Reconstruct(X * TerrainSurface::Spacing, Y * TerrainSurface::Spacing, [this](int I, int J)
     { return Heights[Index(FMath::Clamp(I,0,Samples-1), FMath::Clamp(J,0,Samples-1))]; });
-    SurfaceHalfSamples.Add(Key, Value);
+    Cached=Value;
     return Value;
 }
 
@@ -333,6 +358,7 @@ double AMudTerrain::MeshHeight(FVector2D XY, FVector* SurfaceNormal) const
     const int32 I = FMath::Min(FMath::FloorToInt(X), (Samples-1)*R-1);
     const int32 J = FMath::Min(FMath::FloorToInt(Y), (Samples-1)*R-1);
     const double U = X-I, V = Y-J;
+    if(!SurfaceNormal && U==0. && V==0.) return SurfaceSample(I,J);
     const double SW = SurfaceSample(I,J), SE = SurfaceSample(I+1,J);
     const double NW = SurfaceSample(I,J+1), NE = SurfaceSample(I+1,J+1);
     if (SurfaceNormal)
@@ -383,16 +409,36 @@ FVector AMudTerrain::WaterSoundPoint(FVector2D XY) const
     return FVector(Sample.XY.X, Sample.XY.Y, Sample.Z) * 100;
 }
 
-double AMudTerrain::WaterDepth(FVector2D XY) const
+double AMudTerrain::ChannelLevel(const FRiverSample& Row,FVector2D XY,bool bCreek) const
+{
+    const double Lateral=bCreek?XY.Y-Row.XY.Y:XY.X-Row.XY.X;
+    const double Margin=bCreek?CreekMargin:RiverMargin;
+    double Inside=Row.Width*.5+Margin-FMath::Abs(Lateral);
+    if(bCreek) Inside=FMath::Min3(Inside,XY.X-Creek[0].XY.X,Creek.Last().XY.X-XY.X);
+    if(Inside<-.00001)return -BIG_NUMBER;
+    // At an open edge (a low bank or a cut through the last row) let the
+    // shallow fringe meet the bed. The central channel stays at its datum.
+    const double Fringe=bCreek?4.5:2.;
+    if(Inside>=Fringe)return Row.Z;
+    const double Ground=Height(XY);
+    return FMath::Lerp(FMath::Min(Row.Z,Ground-.10),Row.Z,FMath::SmoothStep(0.,Fringe,Inside));
+}
+
+double AMudTerrain::WaterLevel(FVector2D XY) const
 {
     const auto Point = RiverAt(XY.Y);
-    double SurfaceZ = FMath::Abs(XY.X - Point.XY.X) <= Point.Width * 0.5 + 12.0 ? Point.Z : -BIG_NUMBER;
+    double SurfaceZ = ChannelLevel(Point,XY,false);
     if (!Creek.IsEmpty() && XY.X >= Creek[0].XY.X && XY.X <= Creek.Last().XY.X)
     {
         const auto Brook = CreekAt(XY.X);
-        if (FMath::Abs(XY.Y - Brook.XY.Y) <= Brook.Width * 0.5 + CreekMargin)
-            SurfaceZ = FMath::Max(SurfaceZ, Brook.Z);
+        SurfaceZ = FMath::Max(SurfaceZ,ChannelLevel(Brook,XY,true));
     }
+    return SurfaceZ;
+}
+
+double AMudTerrain::WaterDepth(FVector2D XY) const
+{
+    const double SurfaceZ=WaterLevel(XY);
     return SurfaceZ > -BIG_NUMBER ? FMath::Max(0.0, SurfaceZ - Height(XY)) : 0;
 }
 
@@ -545,23 +591,51 @@ void AMudTerrain::UpdateCell(int32 Cell, double WorkDelta)
     DirtyCell(Cell);
 }
 
-void AMudTerrain::DirtyCell(int32 Cell)
+void AMudTerrain::InvalidateSamples(int32 X,int32 Y)
 {
     constexpr int R=TerrainSurface::Refinement;
-    const int32 CX = Cell % Samples, CY = Cell / Samples, FineSize = (Samples-1)*R+1;
-    for (int32 Y = FMath::Max(0,CY*R-2*R); Y <= FMath::Min(FineSize-1,CY*R+2*R); ++Y)
-        for (int32 X = FMath::Max(0,CX*R-2*R); X <= FMath::Min(FineSize-1,CX*R+2*R); ++X)
-            if (X%R || Y%R) SurfaceHalfSamples.Remove(Y*FineSize+X);
-    if (const int32* Plant = PlantByCell.Find(Cell))
-        DirtyPlants.Add(*Plant);
+    for(int32 J=FMath::Max(0,(Y-2)*R)>>4; J<=((Y+2)*R>>4); ++J)
+        for(int32 I=FMath::Max(0,(X-2)*R)>>4; I<=((X+2)*R>>4); ++I)
+        {
+            auto& Page=SurfacePages[(J&127)*128+(I&127)];
+            if(Page.Tag==J*1024+I) Page.Tag=INDEX_NONE;
+        }
+}
+
+void AMudTerrain::DirtyCell(int32 Cell)
+{
     const int32 X = Cell % Samples, Y = Cell / Samples;
+    // Wheel and tool queries can occur again before the next rendered frame.
+    InvalidateSamples(X,Y);
+    bool AlreadyQueued=false;
+    QueuedCells.Add(Cell,&AlreadyQueued);
+    if(AlreadyQueued) return;
+    // A changed column influences sub-cell samples on either side of the edit.
+    for(int32 J=FMath::Max(Y-2,0);J<=FMath::Min(Y+2,Samples-1);++J)
+        for(int32 I=FMath::Max(X-2,0);I<=FMath::Min(X+2,Samples-1);++I)
+            if(const int32* Plant=PlantByCell.Find(Index(I,J))) DirtyPlants.Add(*Plant);
+    const int32 Tile=TileIndex(X,Y);
+    bSitesDirty=true;
+    for(auto It=BoulderTiles.CreateConstKeyIterator(Tile);It;++It)
+        if(FVector2D::DistSquared(Boulders[It.Value()].XY,FVector2D(X,Y))<1.) DirtyRocks.Add(It.Value());
     if (!bRubbleDirty && !WorkFinish.IsEmpty() &&
         FVector2D::DistSquared(RubbleFocus, FVector2D(X, Y)) <= FMath::Square(RubbleRadius + 2.0))
         bRubbleDirty = true;
-    for (const int32 DX : {-3, 3})
-        for (const int32 DY : {-3, 3})
+    // Revisit each adjacent tile once, including edits on a shared edge.
+    const int32 First=TileIndex(X-3,Y-3), Last=TileIndex(X+3,Y+3);
+    const FVector2D CellXY(X,Y);
+    for(int32 TY=First/TilesPerSide;TY<=Last/TilesPerSide;++TY)
+        for(int32 TX=First%TilesPerSide;TX<=Last%TilesPerSide;++TX)
         {
-            const int32 Id=TileIndex(X+DX,Y+DY);
+            const int32 Id=TY*TilesPerSide+TX;
+            if(Id==Tile) for(auto It=WaterTiles.CreateConstKeyIterator(Id);It;++It)
+            {
+                const int32 Patch=It.Value();
+                if(!WaterBounds.IsValidIndex(Patch) || !WaterBounds[Patch].IsInsideOrOn(CellXY)) continue;
+                if(!DirtyWater.Contains(Patch)) ChangedBeds.Add(Patch,FBox2D(ForceInit));
+                DirtyWater.Add(Patch);
+                ChangedBeds.FindChecked(Patch)+=CellXY;
+            }
             Dirty.Add(Id);
             const int32 X0=(Id%TilesPerSide)*TileSize,Y0=(Id/TilesPerSide)*TileSize;
             const FIntRect Area(FMath::Clamp(X-X0-3,0,TileSize),FMath::Clamp(Y-Y0-3,0,TileSize),
@@ -709,14 +783,15 @@ void AMudTerrain::Deposit(FVector2D XY, double Radius, const Earthwork::Load& Lo
     ApplyFill(Area, Load);
 }
 
-void AMudTerrain::Pour(FVector Origin, FVector Direction, double Radius, const Earthwork::Load& Load)
+void AMudTerrain::Pour(FVector Origin, FVector Direction, double Radius, const Earthwork::Load& Load, double Moisture, double FlowVariation)
 {
-    if (Load.Volume() <= Epsilon)
-        return;
-    const Material Kind = Load.DominantMaterial();
-    const FVector Velocity = Direction.GetSafeNormal2D() * (Kind == Material::Soil ? 0.79 : 1.15) - FVector(0, 0, 0.32);
-    Pours.Add({Origin, Velocity, Radius, Load});
-    ShowSpill(Origin, Load.Volume(), Kind, Direction, -BIG_NUMBER, 0.88);
+    if (Load.Volume() <= 0) return;
+    const auto Kind=Load.DominantMaterial();
+    const double Wet=FMath::Max(Moisture,Kind==Material::Clay?.64:0.);
+    const double Variation=FlowVariation*(1.-Wet*.6);
+    const FVector Velocity=Direction.GetSafeNormal2D()*((Kind==Material::Soil?.79:1.15)+.25*Variation)
+        -FVector(0,0,1.3+.38*Variation);
+    Pours.Add({Origin,Velocity,Radius,Load,Wet});
 }
 
 void AMudTerrain::LandPour(FVector2D Contact, FPour& Pour)
@@ -729,6 +804,10 @@ void AMudTerrain::LandPour(FVector2D Contact, FPour& Pour)
     Contact = InWorld(Contact);
     // The common active-cell solver handles runout after impact for every material.
     Deposit(Contact, Pour.Radius * 0.87, Pour.Mass);
+    const FVector2D Direction=FVector2D(Pour.Velocity).GetSafeNormal();
+    ContactSpray(Contact,Direction,Pour.Velocity.Size(),0,Pour.Mass.Volume()*3*(1.-Pour.Wet*.85));
+    ShowSpill(FVector(Contact,Height(Contact)),Pour.Mass.Volume(),Pour.Mass.DominantMaterial(),
+        Pour.Velocity,-BIG_NUMBER,.35*(1.-.6*Pour.Wet));
 }
 
 void AMudTerrain::RegisterMaterialReceiver(AMudMachine& Machine)
@@ -746,6 +825,7 @@ void AMudTerrain::AdvancePours(double Dt)
         for (int32 Step = 0; Step < Steps; ++Step) AdvancePours(Dt / Steps);
         return;
     }
+    if(Pours.IsEmpty()) return;
     const FVector Gravity(0, 0, -9.81);
     for (int32 Index = Pours.Num() - 1; Index >= 0; --Index)
     {
@@ -755,7 +835,7 @@ void AMudTerrain::AdvancePours(double Dt)
         Portion.Velocity += Gravity * Dt;
         bool bBedImpact = false;
         for (const auto& Receiver : MaterialReceivers)
-            if (Receiver.IsValid() && Receiver->InterceptMaterial(Previous, Next, Portion.Velocity, Portion.Mass))
+            if (Receiver.IsValid() && Receiver->InterceptMaterial(Previous, Next, Portion.Velocity, Portion.Mass, true, Portion.Wet))
             { bBedImpact = true; break; }
         if (Portion.Mass.Volume() <= Epsilon)
         {
@@ -781,6 +861,8 @@ void AMudTerrain::AdvancePours(double Dt)
             Portion.Position = Next;
         }
     }
+    for(const auto& Receiver:MaterialReceivers)
+        if(Receiver.IsValid()) Receiver->FlushReceivedLoad();
 }
 
 void AMudTerrain::SettlePours()
@@ -801,7 +883,7 @@ void AMudTerrain::AdvanceSoil(double Dt)
     SoilFlow.Step(Dt, 768,
         [this](int32 Cell) -> Earthwork::Column& { return Edit(Cell); },
         [this](int32 Cell) { return Wetness(FVector2D(Cell % Samples, Cell / Samples)); },
-        [this](int32 Cell) { UpdateCell(Cell); });
+        [this](int32 Cell) { UpdateCell(Cell); },SettledBed.GetData());
     SoilStepMilliseconds = (FPlatformTime::Seconds() - Started) * 1000;
 }
 
@@ -995,6 +1077,19 @@ void AMudTerrain::PressTrack(FVector2D Center, FVector2D Forward, double HalfLen
         }
         DirtyCell(Cell);
     }
+    // Wear and displacement above are persistent. These short-lived tread
+    // impressions only add detail within the tyre or track contact path.
+    if(Surface(Center)!=Material::Rock && WaterDepth(Center)<.04)
+    {
+        const double Strength=FMath::Clamp(.29+.29*Wetness(Center)+.14*Scrub,.24,.68);
+        const int32 Count=bTracked?3:1;
+        for(int32 I=0;I<Count;++I)
+        {
+            const FVector2D Patch=Center+Forward*((I-(Count-1)*.5)*.216);
+            Prints.Add({Patch,Forward,MeshHeight(Patch),HalfWidth,Scrub,Strength,PrintTime,bTracked});
+        }
+        if(Prints.Num()>512)Prints.RemoveAt(0,32,EAllowShrinking::No);
+    }
     if (Displaced.Volume() <= 0)
         return;
     const double WorldEdge = GetWorldSize();
@@ -1044,6 +1139,8 @@ void AMudTerrain::ShowSpill(FVector Origin, double Volume, Material Type, FVecto
 void AMudTerrain::UpdateSpills(double Dt)
 {
     UpdatePourSurfaces();
+    DrawContacts(Dt);
+    DrawPrints(Dt);
     for (int32 Kind = 0; Kind < Spoil.Num(); ++Kind)
     {
         auto& Batch = Spills[Kind];
@@ -1290,7 +1387,7 @@ void AMudTerrain::BuildTile(int32 Id, int32 Step)
     Vertices.Reserve(Reserve); Normals.Reserve(Reserve); UV.Reserve(Reserve);
     FinishMasks.Reserve(Reserve); MineralMasks.Reserve(Reserve); RockMasks.Reserve(Reserve);
     Colors.Reserve(Reserve); Tangents.Reserve(Reserve); Triangles.Reserve(Cells*Cells*6+Cells*96);
-    struct FCoating { FLinearColor Color; FVector2D Finish, Minerals, Rock; };
+    struct FCoating { FLinearColor Color; FVector2D Finish, Minerals, Rock; FVector BankNormal; };
     TMap<int32,FCoating> Coatings;
     const auto Read = [&](int32 X, int32 Y) -> FCoating
     {
@@ -1303,13 +1400,46 @@ void AMudTerrain::BuildTile(int32 Id, int32 Step)
         const FVector Up = Normal(XY);
         bool Grass = Kind == Material::Soil && FMath::Abs(Original[Cell]-Z)<0.035 && FMath::Abs(Finish)<0.16;
         for (const auto& Pile : Piles) Grass &= FVector2D::DistSquared(XY,Pile.Center)>=FMath::Square(Pile.Radius);
-        auto Color = GroundMasks(Kind,FMath::Max(Wet,FMath::Clamp((Original[Cell]-Z)*0.70,0.0,0.38)),Up.Z,XY,Grass);
+        // Elevated fill dries above the channel even inside the original wet corridor.
+        const double Level=WaterLevel(XY);
+        const double BankWet=Level>-BIG_NUMBER ?
+            FMath::Lerp(Wet*.28,1.,1.-FMath::SmoothStep(.04,1.35,Z-Level)) : Wet;
+        auto Color = GroundMasks(Kind,FMath::Max(BankWet,FMath::Clamp((Original[Cell]-Z)*0.70,0.0,0.38)),Up.Z,XY,Grass);
         const float Rut = FMath::SmoothStep(0.03f,0.54f,TrackWear.FindRef(Cell)/255.0f);
-        Color.R *= 1-0.94f*Rut; Color.B *= 1-0.15f*Rut;
+        const auto* Column = Changed.Find(Cell);
+        const double Packing = Column && !Column->Layers.empty() ? Column->Layers.back().Packing : 0.;
+        // The last grains of a mixed pour must not repaint a whole metre of
+        // ground. Sample the exposed veneer in actual compacted centimetres.
+        double Cover[MaterialCount]{};
+        if(Column && !Column->Layers.empty())
+        {
+            double Remaining=1.;
+            for(auto It=Column->Layers.rbegin();It!=Column->Layers.rend() && Remaining>0.;++It)
+            {
+                const double Share=FMath::Min(Remaining,It->Height()/.065);
+                Cover[static_cast<size_t>(It->Type)]+=Share;
+                Remaining-=Share;
+            }
+            Cover[static_cast<size_t>(Material::Rock)]+=Remaining;
+        }
+        else Cover[static_cast<size_t>(Kind)]=1.;
+        Color.G=Cover[static_cast<size_t>(Material::Gravel)];
+        Color.R *= 1-0.94f*Rut; Color.B = Rut;
         Color.A = FMath::Max(Color.A,static_cast<float>(Wet*0.97*Rut));
+        // The slope limiter can alternate the rise between neighbouring metre
+        // samples. Filter only the shading of nearly planar, untouched banks.
+        // Use the immutable heights so live edits need no wider invalidation.
+        FVector BankNormal=Up;
+        if(Up.Z<.94 && !Column && X>=2 && Y>=2 && X+2<Samples && Y+2<Samples)
+        {
+            const FVector Wide=FVector(Original[Cell-2]-Original[Cell+2],
+                Original[Cell-2*Samples]-Original[Cell+2*Samples],4.).GetSafeNormal();
+            const double Flat=FMath::SmoothStep(.985, .999, FVector::DotProduct(Wide,Up));
+            BankNormal=FMath::Lerp(Up,Wide,Flat*FMath::SmoothStep(.06,.18,1.-Up.Z));
+        }
         FCoating Value{Color, {FMath::Max(0.0,-Finish), FMath::Max(0.0,Finish)},
-            {Kind==Material::Sand ? 1.0 : 0.0, Kind==Material::Clay ? 1.0 : 0.0},
-            {Kind==Material::Rock ? 1.0 : 0.0,0}};
+            {Cover[static_cast<size_t>(Material::Sand)], Cover[static_cast<size_t>(Material::Clay)]},
+            {Cover[static_cast<size_t>(Material::Rock)],Packing},BankNormal};
         Coatings.Add(Cell,Value); return Value;
     };
     const auto Add = [&](double X, double Y, int32 Destination=INDEX_NONE)
@@ -1320,7 +1450,12 @@ void AMudTerrain::BuildTile(int32 Id, int32 Step)
         const FCoating A=Read(GX,GY), B=Read(GX+1,GY), C=Read(GX,GY+1), D=Read(GX+1,GY+1);
         const auto Blend2 = [U,V](FVector2D A,FVector2D B,FVector2D C,FVector2D D)
         { return FMath::Lerp(FMath::Lerp(A,B,U),FMath::Lerp(C,D,U),V); };
-        const FVector Up = Normal(XY);
+        FVector Up = Normal(XY);
+        if(Up.Z<.94)
+        {
+            const FVector Bank=FMath::Lerp(FMath::Lerp(A.BankNormal,B.BankNormal,U),FMath::Lerp(C.BankNormal,D.BankNormal,U),V);
+            Up=FMath::Lerp(Up,Bank,FMath::SmoothStep(.99,.999,FVector::DotProduct(Up,Bank))).GetSafeNormal();
+        }
         const int32 Index=Destination==INDEX_NONE ? Vertices.Num() : Destination;
         if (Destination==INDEX_NONE)
         {
@@ -1387,6 +1522,10 @@ void AMudTerrain::BuildTile(int32 Id, int32 Step)
         Mesh=NewObject<UProceduralMeshComponent>(this); TerrainMeshes[Id]=Mesh;
         Mesh->SetupAttachment(RootComponent); Mesh->SetRelativeLocation(FVector(X0*100,Y0*100,0));
         Mesh->bUseAsyncCooking=true; Mesh->bUseComplexAsSimpleCollision=true;
+        // Screen-space self-occlusion outlines individual triangles at the
+        // terminator of fresh piles. Keep cascaded shadows and contact from
+        // machine parts, but exclude the continuous heightfield as a caster.
+        Mesh->SetCastContactShadow(false);
         Mesh->SetMaterial(0,GroundMaterial); Mesh->RegisterComponent();
     }
     if (TileSteps[Id]==Step)
@@ -1413,12 +1552,12 @@ void AMudTerrain::BuildGroundCover()
     TArray<FTransform> Transforms;
     const FVector2D StartXY(Start.X, Start.Y);
     const FVector2D GoalXY(Goal.X, Goal.Y);
-    constexpr int32 Spacing = 3;
+    constexpr int32 Spacing = 2;
     for (int32 Y = Spacing; Y < Samples - Spacing; Y += Spacing)
     {
         for (int32 X = Spacing; X < Samples - Spacing; X += Spacing)
         {
-            const FVector2D Point(X + Scatter.FRandRange(-1.3, 1.3), Y + Scatter.FRandRange(-1.3, 1.3));
+            const FVector2D Point(X + Scatter.FRandRange(-.96, .96), Y + Scatter.FRandRange(-.96, .96));
             if (FVector2D::DistSquared(Point, StartXY) < FMath::Square(12.0) ||
                 FVector2D::DistSquared(Point, GoalXY) < FMath::Square(11.0) ||
                 Surface(Point) != Earthwork::Material::Soil || WaterDepth(Point) > 0.015)
@@ -1428,15 +1567,17 @@ void AMudTerrain::BuildGroundCover()
             const double Cover = GroundMasks(Earthwork::Material::Soil, Wet, Up.Z, Point, true).R;
             const double Clusters = FMath::SmoothStep(-0.22f, 0.25f, FMath::PerlinNoise2D(Point * 0.29));
             const double Bank = FMath::SmoothStep(0.23, 0.48, Wet) * (1.0 - FMath::SmoothStep(0.58, 0.74, Wet));
-            const double Density = Cover * FMath::Lerp(0.15, 0.84, Clusters) + Bank * Up.Z * 0.18;
+            const double Density = Cover * FMath::Lerp(0.21, 1.24, Clusters) + Bank * Up.Z * 0.28;
             if (Scatter.FRand() > Density)
                 continue;
             const int32 Cell = Index(FMath::RoundToInt(Point.X), FMath::RoundToInt(Point.Y));
             if (PlantByCell.Contains(Cell))
                 continue;
-            const double Width = Scatter.FRandRange(0.76, 1.54);
-            const double HeightScale = Scatter.FRandRange(0.50, 1.24) + Bank * 0.47;
-            const FQuat Lean = FQuat::FindBetweenNormals(FVector::UpVector, (Up + FVector::UpVector).GetSafeNormal());
+            if(Up.Z<.78 || Piles.ContainsByPredicate([&](const FMudPile& P)
+               { return FVector2D::DistSquared(Point,P.Center)<FMath::Square(P.Radius+.5); })) continue;
+            const double Width = Scatter.FRandRange(.84,1.68);
+            const double HeightScale = Scatter.FRandRange(.60,1.35) + Bank*.85;
+            const FQuat Lean = FQuat::FindBetweenNormals(FVector::UpVector, Up);
             const FQuat Facing(FVector::UpVector, Scatter.FRandRange(0, UE_TWO_PI));
             const FTransform Transform(Lean * Facing, FVector(Point.X, Point.Y, Height(Point) - 0.025) * 100.0,
                 FVector(Width, Width, HeightScale));
@@ -1456,15 +1597,21 @@ void AMudTerrain::UpdateGroundCover()
     for (const int32 Id : DirtyPlants)
     {
         FGroundPlant& Plant = Plants[Id];
-        const bool bHide = FMath::Abs(Heights[Plant.Cell] - Original[Plant.Cell]) > 0.075 ||
-            FMath::Abs(WorkFinish.FindRef(Plant.Cell)) > 0.22 ||
-            TrackWear.FindRef(Plant.Cell) >= 72;
-        if (Plant.bHidden == bHide)
-            continue;
-        Plant.bHidden = bHide;
         FTransform Transform = Plant.Transform;
-        if (bHide)
-            Transform.SetScale3D(FVector(0.001));
+        const FVector P=Transform.GetLocation()/100.;
+        const FVector2D XY(P.X,P.Y);
+        const double Delta=Height(XY)-(P.Z+.025);
+        const bool bHide=FMath::Abs(Delta)>.035 || FMath::Abs(WorkFinish.FindRef(Plant.Cell))>.16 ||
+            TrackWear.FindRef(Plant.Cell)>=72 || Surface(XY)!=Material::Soil || WaterDepth(XY)>.015;
+        if(Plant.bHidden==bHide && (bHide || FMath::Abs(Delta-Plant.Offset)<.002)) continue;
+        Plant.bHidden=bHide;
+        Plant.Offset=Delta;
+        if(bHide)
+        {
+            Transform.SetScale3D(FVector(.001));
+            Transform.AddToTranslation(FVector(0,0,-2000));
+        }
+        else Transform.AddToTranslation(FVector(0,0,Delta*100));
         Meadow->UpdateInstanceTransform(Id, Transform, false, false, true);
         bChanged = true;
     }
@@ -1575,7 +1722,23 @@ void AMudTerrain::UpdateTiles(FVector2D Focus)
         for (int32 I = 0; I < Fords.Num(); ++I)
             FordSurveys[I] = SurveyFordRoad(Fords[I]);
     }
+    QueuedCells.Reset();
     UpdateGroundCover();
+    if(bSitesDirty)
+    {
+        for(const auto& Anchor:SiteAnchors)
+        {
+            FVector P=Anchor->GetRelativeLocation();
+            const double Z=Height({P.X*.01,P.Y*.01})*100;
+            if(FMath::Abs(P.Z-Z)>.25) Anchor->SetRelativeLocation({P.X,P.Y,Z});
+        }
+        bSitesDirty=false;
+    }
+    RefreshRocks();
+    for(int32 Id:DirtyWater) UpdateWaterPatch(Id,false);
+    DirtyWater.Reset(); ChangedBeds.Reset();
+    // At a tile corner one edit changes four normal stencils. Finish all local
+    // edits together before spending the separate budget for distant LODs.
     TArray<TPair<double, int32>> Candidates;
     for (int32 Id = 0; Id < TerrainMeshes.Num(); ++Id)
     {
@@ -1585,7 +1748,12 @@ void AMudTerrain::UpdateTiles(FVector2D Focus)
         const int32 Target = Distance < FMath::Square(Near) ? 0 :
             (Distance < FMath::Square(TileSteps[Id]<=1 ? 180.0 : 160.0) ? 1 :
             (Distance < FMath::Square(TileSteps[Id]<=2 ? 300.0 : 275.0) ? 2 : 4));
-        if (Dirty.Contains(Id) || TileSteps[Id] != Target)
+        if (Dirty.Contains(Id) && Distance<=FMath::Square(52.))
+        {
+            BuildTile(Id,0);
+            Dirty.Remove(Id);
+        }
+        else if (Dirty.Contains(Id) || TileSteps[Id] != Target)
             Candidates.Emplace(Distance, Id);
     }
     Candidates.Sort([](const auto& A, const auto& B) { return A.Key < B.Key; });
@@ -1603,92 +1771,310 @@ void AMudTerrain::UpdateTiles(FVector2D Focus)
 
 void AMudTerrain::BuildWater()
 {
-    auto* Mesh = NewObject<UProceduralMeshComponent>(this);
-    Mesh->SetupAttachment(RootComponent);
-    Mesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-    Mesh->SetCastShadow(false);
-    Mesh->SetMaterial(0, GeneratedMaterial(TEXT("River")));
-    TArray<FVector> Points, Normals;
-    TArray<FVector2D> UV;
-    TArray<int32> Triangles;
-    const auto AddWater = [&](const TArray<FRiverSample>& Channel, FVector2D Across, double Margin, bool bCreek)
+    auto* SurfaceMaterial=GeneratedMaterial(TEXT("River"));
+    for(bool bCreek:{false,true})
     {
-        for (int32 I = 0; I < Channel.Num(); ++I)
+        const auto& Channel=bCreek?Creek:River;
+        const int32 Span=bCreek?8:4;
+        for(int32 Row=0;Row+1<Channel.Num();Row+=Span)
         {
-            const FRiverSample& Sample = Channel[I];
-            const int32 J = Points.Num();
-            for (double Side : {-1.0, 1.0})
-            {
-                const FVector2D XY = Sample.XY + Across * (Side * (Sample.Width * 0.5 + Margin));
-                Points.Emplace(XY.X * 100, XY.Y * 100, Sample.Z * 100);
-                Normals.Add(FVector::UpVector);
-                UV.Add(bCreek ? FVector2D(XY.Y, XY.X) : XY);
-            }
-            if (I > 0)
-                Triangles.Append({ J - 2, J, J - 1, J - 1, J, J + 1 });
+            auto* Mesh=NewObject<UProceduralMeshComponent>(this);
+            Mesh->SetupAttachment(RootComponent);
+            Mesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+            Mesh->SetCastShadow(false);
+            Mesh->SetMaterial(0,SurfaceMaterial);
+            const int32 Id=WaterMeshes.Add(Mesh);
+            WaterPatches.Add({bCreek,Row,FMath::Min(Row+Span,Channel.Num()-1)});
+            UpdateWaterPatch(Id,true);
+            Mesh->RegisterComponent();
         }
-    };
-    AddWater(River, FVector2D(1, 0), 14.0, false);
-    AddWater(Creek, FVector2D(0, -1), CreekMargin, true);
-    Mesh->CreateMeshSection_LinearColor(0, Points, Triangles, Normals, UV, {}, {}, false, false);
-    Mesh->RegisterComponent();
+    }
+}
+
+void AMudTerrain::UpdateWaterPatch(int32 Id,bool bCreate)
+{
+    const auto& Patch=WaterPatches[Id];
+    const auto& Channel=Patch.bCreek?Creek:River;
+    const int32 Steps=Patch.bCreek?4:8, Across=Patch.bCreek?20:52;
+    const FVector2D Lateral=Patch.bCreek?FVector2D(0,-1):FVector2D(1,0);
+    const double Margin=Patch.bCreek?CreekMargin:RiverMargin;
+    TArray<FVector> P,N;
+    TArray<FVector2D> UV,Bed,Flow;
+    TArray<int32> Faces;
+    FBox2D Bounds(ForceInit);
+    auto* Mesh=WaterMeshes[Id].Get();
+    const auto* Previous=bCreate?nullptr:Mesh->GetProcMeshSection(0);
+    const auto* Changes=ChangedBeds.Find(Id);
+    const FBox2D AreaChanged=Changes?Changes->ExpandBy(3.):FBox2D(ForceInit);
+    bool Updated=false;
+    const int32 Count=((Patch.Last-Patch.First)*Steps+1)*(Across+1);
+    P.Reserve(Count); N.Reserve(Count); UV.Reserve(Count); Bed.Reserve(Count); Flow.Reserve(Count);
+    for(int32 Row=Patch.First*Steps;Row<=Patch.Last*Steps;++Row)
+    {
+        const double At=double(Row)/Steps;
+        const auto Point=SampleChannel(Channel,At);
+        const auto A=SampleChannel(Channel,At-.5), B=SampleChannel(Channel,At+.5);
+        const double Grade=(A.Z-B.Z)/FMath::Max(1.,FVector2D::Distance(A.XY,B.XY));
+        const double Current=FMath::Clamp(.15+Grade*18.+2.2/Point.Width,.12,1.);
+        for(int32 I=0;I<=Across;++I)
+        {
+            const double Offset=(2.*I/Across-1.)*(Point.Width*.5+Margin);
+            const FVector2D XY=Point.XY+Lateral*Offset;
+            if(Previous && Changes && !AreaChanged.IsInsideOrOn(XY))
+            {
+                const auto& Old=Previous->ProcVertexBuffer[P.Num()];
+                P.Add(Old.Position);N.Add(Old.Normal);UV.Add(Old.UV0);Bed.Add(Old.UV1);Flow.Add(Old.UV2);
+                continue;
+            }
+            const double Level=ChannelLevel(Point,XY,Patch.bCreek);
+            const double Depth=Level-Height(XY);
+            const auto Kind=Surface(XY);
+            const double Silt=Kind==Material::Clay?.92:Kind==Material::Soil?.63:Kind==Material::Sand?.40:.11;
+            const double Edge=1.-FMath::SmoothStep(Point.Width*.3,Point.Width*.62,FMath::Abs(Offset));
+            const int32 V=P.Emplace(XY.X*100,XY.Y*100,Level*100);
+            N.Add(FVector::UpVector);
+            UV.Emplace(Offset,Patch.bCreek?XY.X:XY.Y);
+            Bed.Emplace(Depth,Silt);
+            if(Previous && (Previous->ProcVertexBuffer[V].Position.Z!=P[V].Z ||
+                Previous->ProcVertexBuffer[V].UV1!=Bed[V])) Updated=true;
+            Flow.Emplace(Current*(.32+.68*Edge),Patch.bCreek?1.:0.);
+            if(bCreate)
+            {
+                Bounds+=XY;
+                if(Row>Patch.First*Steps && I>0)
+                    Faces.Append({V-Across-2,V-1,V-Across-1,V-Across-1,V-1,V});
+            }
+        }
+    }
+    if(bCreate)
+    {
+        const auto Area=Bounds.ExpandBy(3.);
+        WaterBounds.Add(Area);
+        for(int32 Y=TileIndex(0,Area.Min.Y)/TilesPerSide;Y<=TileIndex(0,Area.Max.Y)/TilesPerSide;++Y)
+            for(int32 X=TileIndex(Area.Min.X,0);X<=TileIndex(Area.Max.X,0);++X)
+                WaterTiles.Add(Y*TilesPerSide+X,Id);
+        Mesh->CreateMeshSection_LinearColor(0,P,Faces,N,UV,Bed,Flow,{},{},{},false,false);
+    }
+    else if(Updated) Mesh->UpdateMeshSection_LinearColor(0,P,N,UV,Bed,Flow,{},{},{},false);
+}
+
+void AMudTerrain::RefreshRocks()
+{
+    for(int32 Id:DirtyRocks)
+    {
+        const auto& R=Boulders[Id];
+        FTransform Pose;
+        if(!BoulderMesh->GetInstanceTransform(Id,Pose)) continue;
+        // A block settles into a cut, while fill can cover it.
+        const double Z=FMath::Min(Height(R.XY),R.Base)+R.Radius*.18;
+        Pose.SetLocation(FVector(R.XY.X,R.XY.Y,Z)*100);
+        BoulderMesh->UpdateInstanceTransform(Id,Pose,false,false,true);
+    }
+    if(!DirtyRocks.IsEmpty()) BoulderMesh->MarkRenderStateDirty();
+    DirtyRocks.Reset();
 }
 
 void AMudTerrain::BuildMarkers()
 {
     auto* Cube = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
-    const auto Add = [&](UMaterialInterface* Paint, FVector Position, FVector Size)
+    auto* Trim=GeneratedMaterial(TEXT("Chassis"));
+    auto* White=GeneratedMaterial(TEXT("Headlight"));
+    auto* Steel=GeneratedMaterial(TEXT("WornSteel"));
+    auto* Yellow=GeneratedMaterial(TEXT("GoldMarker"));
+    auto* Red=GeneratedMaterial(TEXT("RedMarker"));
+    USceneComponent* Parent=nullptr;
+    TMap<UMaterialInterface*,UInstancedStaticMeshComponent*> Batches;
+    auto Anchor=[&](FVector2D XY)
     {
-        auto* Part = NewObject<UStaticMeshComponent>(this);
-        Part->SetupAttachment(RootComponent);
+        Batches.Reset();
+        Parent=NewObject<USceneComponent>(this);
+        Parent->SetupAttachment(RootComponent);
+        Parent->SetRelativeLocation(FVector(XY,Height(XY))*100);
+        Parent->RegisterComponent();
+        SiteAnchors.Add(Parent);
+    };
+    auto Add=[&](UMaterialInterface* Paint,FVector Position,FVector Size,bool Solid=false)
+    {
+        if(!Solid)
+        {
+            auto*& Batch=Batches.FindOrAdd(Paint);
+            if(!Batch)
+            {
+                Batch=NewObject<UInstancedStaticMeshComponent>(this);
+                Batch->SetupAttachment(Parent);
+                Batch->SetStaticMesh(Cube); Batch->SetMaterial(0,Paint);
+                Batch->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+                Batch->SetCanEverAffectNavigation(false);
+                Batch->RegisterComponent();
+            }
+            Batch->AddInstance(FTransform(FQuat::Identity,Position,Size*.01));
+            return;
+        }
+        auto* Part=NewObject<UStaticMeshComponent>(this);
+        Part->SetupAttachment(Parent);
         Part->SetStaticMesh(Cube);
-        Part->SetMaterial(0, Paint);
-        Part->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+        Part->SetMaterial(0,Paint);
+        Part->SetCollisionEnabled(Solid?ECollisionEnabled::QueryAndPhysics:ECollisionEnabled::NoCollision);
+        if(Solid) Part->SetCollisionProfileName(TEXT("BlockAll"));
         Part->SetRelativeLocation(Position);
-        Part->SetRelativeScale3D(Size);
+        Part->SetRelativeScale3D(Size*.01);
         Part->RegisterComponent();
     };
-    for (bool bStart : {true, false})
+    auto Label=[&](const TCHAR* Name,FVector P,double Yaw,float Size)
     {
-        const FVector Position = (bStart ? Start : Goal) * 100;
-        auto* Paint = GeneratedMaterial(bStart ? TEXT("GoldMarker") : TEXT("RedMarker"));
-        for (double Side : {-1.0, 1.0})
-        {
-            if (bStart)
-            {
-                Add(Paint, Position + FVector(0, Side * 410, 55), FVector(0.22, 0.22, 1.1));
-                Add(Paint, Position + FVector(0, Side * 410, 115), FVector(0.12, 0.44, 0.16));
-            }
-            else
-                Add(Paint, Position + FVector(0, Side * 410, 245), FVector(0.24, 0.24, 4.9));
-        }
-        if (!bStart)
-            Add(Paint, Position + FVector(0, 0, 500), FVector(0.26, 8.45, 0.27));
+        auto* Text=NewObject<UTextRenderComponent>(this);
+        Text->SetupAttachment(Parent);
+        Text->SetRelativeLocationAndRotation(P,FRotator(0,Yaw,0));
+        Text->SetHorizontalAlignment(EHTA_Center);
+        Text->SetVerticalAlignment(EVRTA_TextCenter);
+        Text->SetText(FText::FromString(Name));
+        Text->SetWorldSize(Size);
+        Text->SetTextRenderColor(FColor(249,238,201));
+        Text->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+        Text->SetCullDistance(14000);
+        Text->RegisterComponent();
+    };
+    auto Post=[&](FVector2D XY,UMaterialInterface* Paint)
+    {
+        Anchor(XY);
+        Add(Trim,{0,0,9},{27,27,32});
+        Add(Paint,{0,0,64},{12,12,105});
+        Add(White,{0,0,91},{13,13,16});
+        Add(Trim,{0,0,119},{15,15,6});
+    };
+    for(double Side:{-1.,1.}) Post({Start.X,Start.Y+Side*4.1},Yellow);
+    Anchor({Goal.X,Goal.Y});
+    for(double Side:{-1.,1.})
+    {
+        Add(Steel,{0,Side*410,232},{23,23,540});
+        for(int32 I=0;I<5;++I) Add(I%2?White:Red,{0,Side*410,32.+42*I},{25,25,40});
     }
-    if (!bRoadContract)
-        return;
-    auto* Paint = GeneratedMaterial(TEXT("GoldMarker"));
-    for (const FVector2D Ford : Fords)
+    Add(Red,{0,0,513},{30,850,40});
+    Add(Trim,{0,0,514},{33,385,68});
+    Label(TEXT("LEVERANS"),{-18,0,514},180,49);
+    Label(TEXT("LEVERANS"),{18,0,514},0,49);
+    for(double Side:{-1.,1.})
     {
-        const double Shoulder = RiverAt(Ford.Y).Width * 0.5 + 15.0;
-        for (const double Bank : {-1.0, 1.0})
-            for (const double Side : {-1.0, 1.0})
+        Add(Steel,{0,Side*410,12},{64,64,24});
+        Add(Trim,{0,Side*410,480},{36,36,14});
+        for(int I=0;I<5;++I)
+            Add(White,{0,Side*(215+I*43),513},{32,16,42});
+    }
+    for(const auto& Pile:Piles)
+    {
+        const TCHAR* Kind=Pile.Material==Material::Gravel?TEXT("GRUS"):Pile.Material==Material::Sand?TEXT("SAND"):
+            Pile.Material==Material::Rock?TEXT("KROSS"):Pile.Material==Material::Clay?TEXT("LERA"):TEXT("JORD");
+        Anchor(Pile.Center+FVector2D(Pile.Radius+1.5,0));
+        for(double Side:{-1.,1.}) Add(Steel,{0,Side*69,75},{8,8,198});
+        Add(Yellow,{0,0,160},{11,214,78});
+        Add(Trim,{0,0,160},{13,205,69});
+        for(double Side:{-1.,1.}) Label(Kind,{Side*7.5,0,160},Side>0?0:180,41);
+    }
+    for(const auto& Ford:Fords)
+    {
+        for(double Side:{-1.,1.}) for(double Y:{-4.,4.})
+        {
+            const auto Row=RiverAt(Ford.Y+Y);
+            Post(Row.XY+FVector2D(Side*(Row.Width*.5+4),0),Red);
+        }
+    }
+    // A site cabin on the outer edge of the existing flat equipment pad.
+    if(!WorldId.StartsWith(TEXT("earthworks-"))||bSoilLab) return;
+    const FVector2D Cabin(Start.X-28,Start.Y-9);
+    Anchor(Cabin);
+    SiteFootprints.Add({Cabin,{1.50,3.10}});
+    auto* Wall=GeneratedMaterial(TEXT("Ochre"));
+    auto* Glass=GeneratedMaterial(TEXT("Glass"));
+    Add(Trim,{0,0,0},{295,616,76});
+    Add(Wall,{0,0,153},{300,620,285},true);
+    Add(Steel,{0,0,300},{327,647,15});
+    Add(Trim,{0,0,311},{330,650,9});
+    for(int32 I=0;I<20;++I)
+    {
+        const double Y=30.*I-285;
+        Add(Wall,{-151,Y,152},{6,5,273});
+        Add(Wall,{150,Y,151},{3,4,272});
+        Add(Steel,{0,Y,317},{319,4,4});
+    }
+    for(double Side:{-1.,1.})
+    {
+        for(double End:{-1.,1.}) Add(Trim,{Side*150,End*310,152},{13,13,305});
+        for(int32 I=0;I<10;++I) Add(Wall,{30.*I-135,Side*310,151},{5,5,272});
+        Add(Steel,{0,Side*311,238},{74,8,42});
+        for(int32 I=0;I<5;++I) Add(Trim,{0,Side*316,224.+I*7},{64,4,3});
+        Add(Trim,{152,Side*185,157},{10,167,134});
+        Add(Glass,{158,Side*185,157},{4,151,116});
+        Add(White,{161,Side*185,157},{4,5,116});
+        Add(Steel,{161,Side*185,90},{27,177,7});
+    }
+    Add(Trim,{154,0,123},{12,107,225});
+    Add(Steel,{161,0,121},{5,92,214});
+    Add(Glass,{165,0,178},{4,69,66});
+    Add(White,{170,-33,115},{9,21,5});
+    Add(Trim,{155,0,266},{13,202,45});
+    Label(TEXT("ARBETSBOD"),{163,0,266},0,27);
+    Add(Steel,{182,0,8},{64,124,16});
+    for(double Side:{-1.,1.})
+    {
+        Add(Steel,{169,Side*185,228},{38,188,5});
+        Add(Trim,{161,Side*185,161},{6,151,5});
+        Add(Steel,{147,Side*318,153},{9,9,306});
+    }
+    // Spare culvert pipe racks at the satellite pad. Keep the centre clear.
+    for(const FVector2D& Pad:WorkPads)
+    {
+        if(FVector2D::Distance(Pad,FVector2D(Start))<40. || FVector2D::Distance(Pad,FVector2D(Goal))<40.) continue;
+        const FVector2D Rack=Pad+FVector2D(-15.,-10.);
+        Anchor(Rack);
+        SiteFootprints.Add({Rack,{2.6,1.56}});
+        for(double End:{-1.,1.})
+        {
+            Add(Trim,{End*185,0,13},{32,312,35});
+            for(double Side:{-1.,1.}) Add(Yellow,{End*185,Side*150,61},{14,14,132});
+        }
+        auto* Tubes=NewObject<UInstancedStaticMeshComponent>(this);
+        Tubes->SetupAttachment(Parent);
+        Tubes->SetStaticMesh(LoadObject<UStaticMesh>(nullptr,TEXT("/Engine/BasicShapes/Cylinder.Cylinder")));
+        Tubes->SetMaterial(0,Steel);
+        Tubes->SetCollisionProfileName(TEXT("BlockAll"));
+        Tubes->RegisterComponent();
+        for(int Row=0;Row<2;++Row) for(int I=0;I<3-Row;++I)
+        {
+            const double Y=(I-1+Row*.5)*94.,Z=76.+Row*81.;
+            Tubes->AddInstance(FTransform(FRotator(90,0,0),{0,Y,Z},{.92,.92,5.2}));
+            for(double Side:{-1.,1.})
             {
-                const FVector2D Point = Ford + FVector2D(Bank * Shoulder, Side * 3.3);
-                const FVector Base = FVector(Point.X, Point.Y, Height(Point)) * 100;
-                Add(Paint, Base + FVector(0, 0, 56), FVector(0.13, 0.13, 1.12));
-                Add(Paint, Base + FVector(0, 0, 116), FVector(0.10, 0.37, 0.15));
+                Add(Trim,{Side*172,Y,Row?191.:116.},{12,77,5});
+                Add(Yellow,{Side*172,Y,Row?194.:119.},{7,74,3});
             }
+        }
+        Anchor(Pad+FVector2D(-15.,-5.));
+        Add(Steel,{0,0,107},{10,10,244});
+        Add(Trim,{0,0,195},{9,246,64});
+        Label(TEXT("MATERIAL"),{5,0,195},0,36);
+        Label(TEXT("MATERIAL"),{-5,0,195},180,36);
     }
 }
 
 bool AMudTerrain::HitsTree(FVector2D XY, double Radius, bool bClear)
 {
+    for(const auto& Site:SiteFootprints)
+    {
+        const FVector2D D=XY-Site.Center;
+        if(FMath::Square(FMath::Max(0.,FMath::Abs(D.X)-Site.Half.X))+
+           FMath::Square(FMath::Max(0.,FMath::Abs(D.Y)-Site.Half.Y))<=FMath::Square(Radius)) return true;
+    }
     // Tree removal is handled by root failure and persistent rigid bodies.
     TSet<int32> RockTiles;
     for(double DX:{-Radius-2.1,Radius+2.1})for(double DY:{-Radius-2.1,Radius+2.1})RockTiles.Add(TileIndex(XY.X+DX,XY.Y+DY));
     for(int32 Tile:RockTiles)for(auto It=BoulderTiles.CreateConstKeyIterator(Tile);It;++It)
-    {const auto& Rock=Boulders[It.Value()];if(FVector2D::Distance(XY,Rock.XY)<Radius+Rock.Radius)return true;}
+    {
+        const auto& Rock=Boulders[It.Value()];
+        if(FVector2D::DistSquared(XY,Rock.XY)>=FMath::Square(Radius+Rock.Radius)) continue;
+        const double Cover=FMath::Max(0.,Height(Rock.XY)-Rock.Base);
+        const double Exposed=1.-FMath::SmoothStep(.38,.84,Cover/Rock.Radius);
+        if(Exposed>.01 && FVector2D::Distance(XY,Rock.XY)<Radius+Rock.Radius*Exposed) return true;
+    }
     const FVector Probe(XY.X*100,XY.Y*100,(Height(XY)+.9)*100);
     for(AActor* Actor:FallenActors)
     {
@@ -1698,8 +2084,8 @@ bool AMudTerrain::HitsTree(FVector2D XY, double Radius, bool bClear)
     }
     bool bHit = false;
     TSet<int32> Tiles;
-    for (const double DX : {-Radius, Radius})
-        for (const double DY : {-Radius, Radius})
+    for (const double DX : {-Radius-.5, Radius+.5})
+        for (const double DY : {-Radius-.5, Radius+.5})
             Tiles.Add(TileIndex(XY.X + DX, XY.Y + DY));
     for (int32 Tile : Tiles)
     {
@@ -1723,8 +2109,8 @@ void AMudTerrain::HideTree(int32 Id)
     Hidden.SetScale3D(FVector(0.001));
     Hidden.AddToTranslation(FVector(0, 0, -2000));
     Trunks->UpdateInstanceTransform(Id, Hidden, false, true, true);
-    for (int32 Tier = 0; Tier < CrownInstancesPerTree; ++Tier)
-        Crowns->UpdateInstanceTransform(Id * CrownInstancesPerTree + Tier, Hidden, false, Tier == CrownInstancesPerTree - 1, true);
+    CrownMesh(Trees[Id])->UpdateInstanceTransform(Trees[Id].CrownIndex,Hidden,false,true,true);
+    if(auto* Proxy=TreeContacts.FindRef(Id)) Proxy->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 }
 
 TSharedRef<FJsonObject> AMudTerrain::SaveTerrain() const
@@ -1773,6 +2159,7 @@ TSharedRef<FJsonObject> AMudTerrain::SaveTerrain() const
             Values.Add(MakeShared<FJsonValueNumber>(Value));
         for (const double Volume : Portion.Mass.Volumes)
             Values.Add(MakeShared<FJsonValueNumber>(Volume));
+        Values.Add(MakeShared<FJsonValueNumber>(Portion.Wet));
         Falling.Add(MakeShared<FJsonValueArray>(MoveTemp(Values)));
     }
     Data->SetArrayField(TEXT("fallingLoads"), Falling);
@@ -1816,9 +2203,10 @@ bool AMudTerrain::RestoreTerrain(const TSharedPtr<FJsonObject>& Data)
         for (const auto& Row : *Falling)
         {
             const TArray<TSharedPtr<FJsonValue>>* Values;
-            if (!Row->TryGetArray(Values) || (Values->Num() != 10 && Values->Num() != 7 + static_cast<int32>(MaterialCount)))
+            if (!Row->TryGetArray(Values) || (Values->Num() != 10 && Values->Num() != 7 + static_cast<int32>(MaterialCount) &&
+                Values->Num() != 8 + static_cast<int32>(MaterialCount)))
                 return false;
-            double Number[7 + MaterialCount]{};
+            double Number[8 + MaterialCount]{};
             for (int32 I = 0; I < Values->Num(); ++I)
                 if (!(*Values)[I]->TryGetNumber(Number[I]) || !FMath::IsFinite(Number[I]))
                     return false;
@@ -1836,8 +2224,10 @@ bool AMudTerrain::RestoreTerrain(const TSharedPtr<FJsonObject>& Data)
                     return false;
                 Mass.Volumes[M] = Number[7 + M];
             }
+            const double Wet=Number[7+MaterialCount];
+            if (Wet<0 || Wet>1) return false;
             if (Mass.Volume() > Epsilon)
-                RestoredPours.Add({Position, Velocity, Radius, Mass});
+                RestoredPours.Add({Position, Velocity, Radius, Mass,Wet});
         }
     }
     for (const auto& Value : *Edits)
@@ -1891,6 +2281,10 @@ bool AMudTerrain::RestoreTerrain(const TSharedPtr<FJsonObject>& Data)
         DirtyCell(Entry.Key);
     TrackWear = MoveTemp(RestoredTracks);
     Pours = MoveTemp(RestoredPours);
+    Motes.Reset();
+    Prints.Reset();NextPrint=0;
+    for(auto& Batch:Spills)
+        for(auto& Piece:Batch.Pieces) if(Piece.Life>0) Piece.Life=UE_SMALL_NUMBER;
     for (const auto& Entry : TrackWear)
         DirtyCell(Entry.Key);
     Changed = MoveTemp(Restored);
@@ -1901,7 +2295,7 @@ bool AMudTerrain::RestoreTerrain(const TSharedPtr<FJsonObject>& Data)
     bRubbleDirty = true;
     NextRubbleUpdate = 0;
     Heights = Original;
-    SurfaceHalfSamples.Reset();
+    for(auto& Page:SurfacePages) Page.Tag=INDEX_NONE;
     bRestoringTerrain=true;
     for (const auto& Entry : Changed)
     {
@@ -1916,10 +2310,57 @@ bool AMudTerrain::RestoreTerrain(const TSharedPtr<FJsonObject>& Data)
         {
             Trees[Id].bRemoved = false;
             Trunks->UpdateInstanceTransform(Id, Trees[Id].Trunk, false, true, true);
-            for (int32 Tier = 0; Tier < CrownInstancesPerTree; ++Tier)
-                Crowns->UpdateInstanceTransform(Id * CrownInstancesPerTree + Tier, Trees[Id].Crown[Tier],
-                    false, Tier == CrownInstancesPerTree - 1, true);
+            CrownMesh(Trees[Id])->UpdateInstanceTransform(Trees[Id].CrownIndex,Trees[Id].Crown,false,true,true);
         }
     }
     return RestoreEnvironment(*Data,false);
+}
+
+// A distant continuation beyond the playable square. No physics, navigation
+// or shadow casters outside the map. All four edges share their corner samples.
+void AMudTerrain::BuildHorizon()
+{
+    const int32 Size=GetWorldSize();
+    const double Half=Size*.5;
+    const FVector2D Center(Half,Half);
+    const double Rings[]={0.,6.,22.,55.,116.,210.,350.,560.,820.,1150.};
+    for(int Side=0;Side<4;++Side)
+    {
+        TArray<FVector> P,N;
+        TArray<FVector2D> UV;
+        TArray<FLinearColor> C;
+        TArray<int32> Faces;
+        const int32 Width=Size/4+1;
+        for(int32 Row=0;Row<UE_ARRAY_COUNT(Rings);++Row)
+        {
+            const double D=Rings[Row];
+            for(int32 I=0;I<Width;++I)
+            {
+                const double U=I*4.;
+                const FVector2D Edge=Side==0?FVector2D(U,0.):Side==1?FVector2D(Size,U):
+                    Side==2?FVector2D(Size-U,Size):FVector2D(0.,Size-U);
+                const FVector2D XY=Center+(Edge-Center)*(1.+D/Half);
+                const double Ridge=FMath::PerlinNoise2D(XY*.0037)*100.+FMath::PerlinNoise2D(XY*.011)*25.;
+                const double Z=FMath::Lerp(Height(Edge),95.+D*.19+Ridge,FMath::SmoothStep(0.,340.,D));
+                const int32 V=P.Emplace(XY,Z);
+                P[V]*=100.;
+                UV.Add(XY); C.Emplace(.52,0.,0.,.26);
+                N.Add(FVector::ZeroVector);
+                if(Row && I) Faces.Append({V-Width-1,V-Width,V-1,V-1,V-Width,V});
+            }
+        }
+        // Outward rings run clockwise as viewed from above.
+        for(int32 I=0;I<Faces.Num();I+=3)
+        {
+            const int32 A=Faces[I],B=Faces[I+1],D=Faces[I+2];
+            const FVector Normal=FVector::CrossProduct(P[D]-P[A],P[B]-P[A]).GetSafeNormal();
+            N[A]+=Normal;N[B]+=Normal;N[D]+=Normal;
+        }
+        for(auto& Up:N) Up.Normalize();
+        auto* Mesh=NewObject<UProceduralMeshComponent>(this);
+        Mesh->SetupAttachment(RootComponent);Mesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+        Mesh->SetCastShadow(false);Mesh->SetCanEverAffectNavigation(false);Mesh->SetMaterial(0,GroundMaterial);
+        Mesh->CreateMeshSection_LinearColor(0,P,Faces,N,UV,{},{},{},C,{},false,false);
+        Mesh->RegisterComponent();
+    }
 }

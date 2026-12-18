@@ -37,7 +37,9 @@ void AMudOperator::TogglePauseMenu()
     PC->bShowMouseCursor = true;
     PC->SetInputMode(FInputModeGameAndUI().SetHideCursorDuringCapture(false)
         .SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock));
-    GEngine->GameViewport->SetMouseCaptureMode(EMouseCaptureMode::NoCapture);
+    // SceneViewport discards the first button press on an uncaptured game
+    // viewport in NoCapture mode. Capture only for the duration of a click.
+    GEngine->GameViewport->SetMouseCaptureMode(EMouseCaptureMode::CaptureDuringMouseDown);
     if (GEngine->GameViewport->Viewport)
     {
         const FIntPoint Size = GEngine->GameViewport->Viewport->GetSizeXY();

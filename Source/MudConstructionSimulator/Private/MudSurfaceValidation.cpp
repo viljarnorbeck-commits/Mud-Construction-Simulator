@@ -43,6 +43,8 @@ bool AMudTerrain::ValidateSurfaceRendering(FVector2D Focus)
     Earthwork::Load LocalFill; LocalFill.Add(Earthwork::Material::Gravel,0.35);
     Deposit(P+FVector2D(.6,.3),.8,LocalFill);
     double Error=0; int32 Checked=0,VerticalTriangles=0,InvalidNormals=0;
+    TMap<FIntPoint,FProcMeshVertex> Borders;
+    int32 Shared=0, Mismatches=0;
     for (int32 Id=0; Id<TerrainMeshes.Num(); ++Id)
     {
         const FVector2D Center((Id%TilesPerSide+.5)*TileSize,(Id/TilesPerSide+.5)*TileSize);
@@ -66,15 +68,25 @@ bool AMudTerrain::ValidateSurfaceRendering(FVector2D Focus)
                 Point+=Mesh->GetComponentTransform().TransformPosition(Section->ProcVertexBuffer[Section->ProcIndexBuffer[I+Corner]].Position)/300;
             Error=FMath::Max(Error,FMath::Abs(Point.Z-Height(FVector2D(Point.X,Point.Y)))); ++Checked;
         }
-        // All LODs must agree with the shared half-metre boundary, without skirts.
+        // Check the actual coating and normal on both sides, including mixed LODs.
         for (const auto& Vertex:Section->ProcVertexBuffer)
             if (Vertex.Position.X==0 || Vertex.Position.Y==0 || Vertex.Position.X==TileSize*100 || Vertex.Position.Y==TileSize*100)
             {
                 const FVector Point=Mesh->GetComponentTransform().TransformPosition(Vertex.Position)/100;
                 Error=FMath::Max(Error,FMath::Abs(Point.Z-Height(FVector2D(Point.X,Point.Y)))); ++Checked;
+                const FIntPoint Key(FMath::RoundToInt(Point.X*100),FMath::RoundToInt(Point.Y*100));
+                if(const auto* Other=Borders.Find(Key))
+                {
+                    ++Shared;
+                    if(!Other->Normal.Equals(Vertex.Normal,.0001)||Other->Color!=Vertex.Color||
+                       !Other->UV1.Equals(Vertex.UV1,.0001)||!Other->UV2.Equals(Vertex.UV2,.0001)||
+                       !Other->UV3.Equals(Vertex.UV3,.0001)) ++Mismatches;
+                }
+                else Borders.Add(Key,Vertex);
             }
     }
-    Passed &= Error<0.0005 && Checked>100 && !VerticalTriangles && !InvalidNormals;
+    Passed &= Error<0.0005 && Checked>100 && !VerticalTriangles && !InvalidNormals && Shared>100 && !Mismatches;
+    UE_LOG(LogTemp,Display,TEXT("Terrain material borders: %d shared vertices, %d mismatches"),Shared,Mismatches);
     UE_LOG(LogTemp,Display,TEXT("Terrain topology: vertical/degenerate triangles %d, invalid normals %d"),VerticalTriangles,InvalidNormals);
     UE_LOG(LogTemp,Display,TEXT("Surface reconstruction: restore/local-update/mesh/seams %d, samples %d, maximum contact error %.8f m"),Passed,Checked,Error);
     return RestoreTerrain(OriginalState) && Passed;

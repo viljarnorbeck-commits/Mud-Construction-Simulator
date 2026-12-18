@@ -26,6 +26,7 @@
 #include "Misc/Paths.h"
 #include "Misc/Parse.h"
 #include "MudAudio.h"
+#include "MudDaylight.h"
 #include "MudMachine.h"
 #include "MudTerrain.h"
 #include "SoilValidation.h"
@@ -37,6 +38,10 @@
 #include "Serialization/JsonSerializer.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "UnrealClient.h"
+#if WITH_EDITOR
+#include "AssetCompilingManager.h"
+#include "Misc/App.h"
+#endif
 #if PLATFORM_WINDOWS
 #include "Windows/WindowsHWrapper.h"
 #endif
@@ -627,6 +632,7 @@ AMudOperator::AMudOperator()
     Camera = CreateDefaultSubobject<UCameraComponent>(TEXT("Camera"));
     Camera->SetupAttachment(RootComponent);
     Camera->SetFieldOfView(80.f);
+    MudDaylight::Apply(Camera->PostProcessSettings);
     FootAvatar = CreateDefaultSubobject<USkeletalMeshComponent>(TEXT("FootAvatar"));
     FootAvatar->SetupAttachment(RootComponent);
     FootAvatar->SetCollisionEnabled(ECollisionEnabled::NoCollision);
@@ -686,6 +692,18 @@ void AMudOperator::BeginPlay()
     {
         bInitializeFailed=true; // The diagnostic actor owns the simulation; no player autosave is armed.
         auto* Validation=GetWorld()->SpawnActor<AMudWorldValidation>();Validation->Initialize(Terrain);
+        return;
+    }
+    if (FParse::Param(FCommandLine::Get(), TEXT("MudCrossingValidation")))
+    {
+        bProtectSave = true;
+        const FString TestPath = FPaths::ProjectSavedDir() / TEXT("CrossingTest/Valley.json");
+        // Never overwrite an existing profile, even if the caller omits isolation flags.
+        const bool Passed = FPaths::IsSamePath(TestPath, SavePath()) &&
+            !IFileManager::Get().FileExists(*TestPath) && VerifyBuiltCrossing();
+        bInitializeFailed = true;
+        UE_LOG(LogTemp, Display, TEXT("Loaded crossing validation: %s"), Passed ? TEXT("passed") : TEXT("failed"));
+        FPlatformMisc::RequestExitWithStatus(false, Passed ? 0 : 1);
         return;
     }
     if (FParse::Param(FCommandLine::Get(), TEXT("MudLoaderValidation")))
@@ -759,7 +777,21 @@ void AMudOperator::BeginPlay()
         PC->bShowMouseCursor = false;
     }
     if (FParse::Param(FCommandLine::Get(), TEXT("MudHighResolution")))
-        ApplyQualityMode(true);
+    {
+        // The desktop launcher controls the window only. Keep the saved
+        // internal scale and quality groups, including the performance preset.
+        auto* Settings=GEngine->GetGameUserSettings();
+        Settings->SetFullscreenMode(EWindowMode::WindowedFullscreen);
+        Settings->SetScreenResolution(Settings->GetDesktopResolution());
+        Settings->ApplyResolutionSettings(false);
+    }
+    FString Preset;
+    if(FParse::Value(FCommandLine::Get(),TEXT("MudPreset="),Preset))
+    {
+        if(Preset==TEXT("Quality")) QualityMode();
+        else if(Preset==TEXT("Balanced")) BalancedMode();
+        else if(Preset==TEXT("Performance")) PerformanceMode();
+    }
     const bool bBenchmark = FParse::Param(FCommandLine::Get(), TEXT("MudBenchmark"));
     if (bBenchmark && !Terrain->Fords.IsEmpty() && !Terrain->Piles.IsEmpty())
     {
@@ -777,7 +809,16 @@ void AMudOperator::BeginPlay()
     InitializeFootAvatar();
     ResetFootMotion(LookYaw);
     Audio->Initialize();
-    if (!bBenchmark && GetWorld()->WorldType == EWorldType::Game)
+    ResetMachineView();
+    if(FParse::Param(FCommandLine::Get(),TEXT("MudMeasure")) || FParse::Param(FCommandLine::Get(),TEXT("MudAtlas")))
+        BeginSurvey();
+    else if(FParse::Value(FCommandLine::Get(),TEXT("MudLightingReview="),LightingFolder) && !LightingFolder.IsEmpty())
+    {
+        bProtectSave=true;
+        bShowHelp=false;
+        IFileManager::Get().MakeDirectory(*LightingFolder,true);
+    }
+    else if (!bBenchmark && GetWorld()->WorldType == EWorldType::Game)
     {
         if (IFileManager::Get().FileExists(*LoadPath()))
             bProtectSave = !RestoreProgress();
@@ -785,6 +826,12 @@ void AMudOperator::BeginPlay()
     }
     Terrain->UpdateTiles(GetPosition());
     UpdateCamera();
+#if WITH_EDITOR
+    // The local -game launcher can display an uncompiled normal map as black
+    // terrain on its first frame. Cooked builds already have platform data.
+    if (GetWorld()->WorldType==EWorldType::Game && FApp::CanEverRender())
+        FAssetCompilingManager::Get().FinishAllCompilation();
+#endif
 }
 
 void AMudOperator::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -812,6 +859,14 @@ void AMudOperator::Tick(float Dt)
     MessageTime = FMath::Max(0.0, MessageTime - Dt);
     if (bInitializeFailed || !Terrain)
         return;
+    if(!LightingFolder.IsEmpty())
+    {
+        // Shipping can ignore the editor's -fps switch. Keep the same
+        // physical interval per input and capture across both builds.
+        Dt=1.f/12.f;
+        ReviewLighting();
+    }
+    if(!SurveyDir.IsEmpty()) SurveyInput();
     const double FrameStep = FMath::Min(0.12, static_cast<double>(Dt));
     if (FrameStep > 0)
     {
@@ -845,12 +900,19 @@ void AMudOperator::Tick(float Dt)
             if (bPadHydraulics)
                 Hydraulics += FVector2D(PadHydraulicA, PadHydraulicB);
         }
+        // Contact positions and track phase still advance at solver frequency.
+        // Upload the two instance buffers once, after the last substep.
+        auto* Driven=GetMachine();
+        if(Driven) Driven->DeferTrackVisuals();
         for (int32 Index = 0; Index < Substeps; ++Index)
             Step(FrameStep / Substeps, Hydraulics, Direct);
+        if(Driven) Driven->FlushTrackVisuals(*Terrain);
         MouseHydraulics = {};
     }
     const FVector2D Location = GetPosition();
-    Terrain->UpdateTiles(Location);
+    const double TileStart=SurveyDir.IsEmpty()?0.:FPlatformTime::Seconds();
+    if(!bSurveyAtlas) Terrain->UpdateTiles(Location);
+    const double TileMs=SurveyDir.IsEmpty()?0.:(FPlatformTime::Seconds()-TileStart)*1000.;
     Terrain->UpdateSpills(FMath::Min(Dt, 0.1f));
     Terrain->UpdateEnvironment(Location,FMath::Min(Dt,0.1f));
     if (NextAutosave > 0 && !bProtectSave && FPlatformTime::Seconds() >= NextAutosave)
@@ -862,6 +924,8 @@ void AMudOperator::Tick(float Dt)
     if (Location.X < 0 || Location.Y < 0 || Location.X > Width || Location.Y > Width)
         return;
     UpdateCamera(Dt);
+    if(!LightingFolder.IsEmpty()) CaptureLighting();
+    if(!SurveyDir.IsEmpty()) SurveySample(TileMs);
     Audio->Mix(Dt, *Terrain, Location, GetMachine(), Fleet, bCab, bBrake);
     if (BenchmarkStart > 0)
         UpdateBenchmark();
@@ -889,6 +953,7 @@ void AMudOperator::Step(double Dt, const FVector2D& Hydraulics, const MachineMot
     {
         if (Other == Machine)
             continue;
+        Other->AgeFinish(Dt);
         if (Other->IsTipping())
             Other->Work(Dt, 0, 0, *Terrain, Fleet);
     }
@@ -913,7 +978,8 @@ void AMudOperator::Step(double Dt, const FVector2D& Hydraulics, const MachineMot
             {
                 const double Available = Machine->Capacity() - Machine->Cargo.Volume();
                 auto Load = Terrain->DrawFromPile(*Nearest, Machine->Position, FMath::Min(Available, Dt * 6.4));
-                Machine->Cargo.Receive(Load);
+                Machine->ReceiveLoad(Load,Terrain->Wetness(Nearest->Center));
+                Machine->SoilTool(Load,Terrain->Wetness(Nearest->Center));
                 if (Load.Volume() > Epsilon)
                     Machine->RecordEarthSound(Load.Volume() / Dt, Load.DominantMaterial());
                 if (Load.Volume() < Epsilon)
@@ -949,48 +1015,82 @@ void AMudOperator::Step(double Dt, const FVector2D& Hydraulics, const MachineMot
     }
 }
 
+void AMudOperator::ResetMachineView()
+{
+    const auto* Machine=GetMachine();
+    if(!Machine) return;
+    const bool Excavator=Machine->Kind==EMudMachine::Excavator;
+    const bool Hauler=Machine->Kind==EMudMachine::Dumper || Machine->Kind==EMudMachine::Truck;
+    LookYaw=Excavator?-55.:Hauler?-42.:-49.;
+    LookPitch=Excavator?-27.:Hauler?-22.:-24.;
+    ResetCabView();
+}
+
+void AMudOperator::ResetCabView()
+{
+    const auto Kind=GetMachine()->Kind;
+    const bool Hauler=Kind==EMudMachine::Truck || Kind==EMudMachine::Dumper;
+    CabYaw=0;
+    CabPitch=Kind==EMudMachine::Dozer?-22.:Hauler?-10.:Kind==EMudMachine::Loader?-17.:-13.;
+    bCameraCut=true;
+}
+
 void AMudOperator::UpdateCamera(float Dt)
 {
     auto* Machine = GetMachine();
     FootAvatar->SetVisibility(!Machine);
     UpdateDriverAvatar(Machine);
+    const bool Cut=bCameraCut || Dt<=0;
+    bCameraCut=false;
+    if(Cut)
+    {
+        Camera->NotifyCameraCut();
+        CameraRise=0;
+    }
     if (!Machine)
     {
+        Camera->SetFieldOfView(80.f);
         UpdateFootView(Dt);
         return;
     }
+    const bool Loader=Machine->Kind==EMudMachine::Loader;
+    const bool Excavator=Machine->Kind==EMudMachine::Excavator;
+    const bool Hauler=Machine->Kind==EMudMachine::Dumper || Machine->Kind==EMudMachine::Truck;
     if (bCab)
     {
+        Camera->SetFieldOfView(Loader || Machine->Kind==EMudMachine::Dozer?96.f:Hauler?87.f:92.f);
         const FTransform Seat = Machine->CabView();
         Camera->SetWorldLocationAndRotation(Seat.GetLocation(),
             Seat.GetRotation() * FRotator(CabPitch, CabYaw, 0).Quaternion());
         Machine->UpdateCabInstruments();
         return;
     }
-    const FVector2D Position = GetPosition();
-    FVector Focus(Position.X * 100, Position.Y * 100, (Terrain->Height(Position) + 2.1) * 100);
-    const double VehicleYaw = Machine ? Machine->Heading : 0;
-    const double UpperStructureYaw = Machine && Machine->Kind == EMudMachine::Excavator ? Machine->Swing : 0;
-    if (Machine && Machine->Kind == EMudMachine::Excavator)
-        Focus += FRotator(0, VehicleYaw + UpperStructureYaw, 0).Vector() * 180;
-    const FRotator Rotation(LookPitch, VehicleYaw + LookYaw, 0);
-    FVector View = Focus;
-    if (Machine)
+    Camera->SetFieldOfView(Hauler?76.f:78.f);
+    // Use the supported chassis height, not the height of a newly cut cell
+    // directly below the pivot. Only partly follow the moving implement.
+    const FVector Body=Machine->GetActorLocation();
+    const FVector ToLip=Machine->ToolPoint()*100.-Body;
+    const FVector Offset=FVector(ToLip.X,ToLip.Y,0).GetClampedToMaxSize(Excavator?760.:510.);
+    const double Weight=Excavator?.27:Loader?.24:Hauler?.14:.25;
+    const FVector Focus=Body+Offset*Weight+FVector(0,0,(Hauler?218.:188.)+
+        FMath::Clamp(ToLip.Z*.16,0.,72.));
+    const FRotator Rotation(LookPitch,Machine->Heading+LookYaw,0);
+    const double Arm=FMath::Max(Distance,Hauler?7.2:Excavator?6.2:5.0);
+    FVector View=Focus-Rotation.Vector()*Arm*100.;
+    // Solve the rise required to see past the highest intervening bank.
+    // Avoid snapping through the chassis or hopping in tenths of a zoom step.
+    double Rise=0;
+    const int32 Count=FMath::CeilToInt(Arm/.38);
+    for(int32 I=1;I<=Count;++I)
     {
-        View -= Rotation.Vector() * Distance * 100;
-        for (int32 I = 1; I < 10; ++I)
-        {
-            const FVector Sample = FMath::Lerp(Focus, View, I / 10.0);
-            if (Sample.Z < (Terrain->Height(XY(Sample) / 100.0) + 0.40) * 100)
-            {
-                View = FMath::Lerp(Focus, View, (I - 1) / 10.0);
-                break;
-            }
-        }
+        const double T=double(I)/Count;
+        const FVector Point=FMath::Lerp(Focus,View,T);
+        const double Floor=Terrain->MeshHeight(XY(Point)*.01)*100.+FMath::Lerp(18.,65.,T);
+        Rise=FMath::Max(Rise,(Floor-Point.Z)/T);
     }
-    const double MinimumZ = (Terrain->Height(XY(View) / 100.0) + 0.65) * 100;
-    View.Z = FMath::Max(View.Z, MinimumZ);
-    Camera->SetWorldLocationAndRotation(View, Rotation);
+    CameraRise=Cut || Rise>=CameraRise ? Rise : FMath::Lerp(CameraRise,Rise,1.-FMath::Exp(-Dt*6.));
+    View.Z+=CameraRise;
+    Camera->SetWorldLocationAndRotation(View,(Focus-View).Rotation());
 }
 
 void AMudOperator::UpdateBenchmark()
@@ -1134,9 +1234,7 @@ void AMudOperator::SwitchCamera()
     if (!GetMachine())
         return;
     bCab = !bCab;
-    CabYaw = 0;
-    CabPitch = -15;
-    Camera->SetFieldOfView(bCab ? 92.f : 80.f);
+    ResetCabView();
     Audio->Interface(TEXT("Switch"));
 }
 
@@ -1206,7 +1304,8 @@ void AMudOperator::EnterExit()
         const auto* Machine = GetMachine();
         Audio->Play(TEXT("Door"), Machine->CabView().GetLocation(), 0.72f, 1.04f);
         LookYaw = FRotator::NormalizeAxis(LookYaw - Machine->Heading);
-        LookPitch = -21;
+        LookPitch = -24;
+        bCameraCut=true;
         bBrake = false;
         UpdateCamera();
     }
@@ -1222,10 +1321,7 @@ void AMudOperator::SwapVehicle()
     MouseHydraulics = {};
     Active = (Active + 1) % Fleet.Num();
     Audio->Interface(TEXT("Switch"));
-    CabYaw = 0;
-    CabPitch = -15;
-    LookYaw = GetMachine()->Kind == EMudMachine::Excavator ? -55 : -35;
-    LookPitch = GetMachine()->Kind == EMudMachine::Excavator ? -27 : -21;
+    ResetMachineView();
     bDepotLoad = bCruise = false;
     UpdateCamera();
 }
@@ -1435,6 +1531,10 @@ bool AMudOperator::WriteProgress() const
         Row->SetNumberField(TEXT("swing"), Machine->Swing);
         Row->SetNumberField(TEXT("blade"), Machine->Blade);
         Row->SetNumberField(TEXT("bladeYaw"), Machine->BladeYaw);
+        Machine->SaveFinish(*Row);
+        Row->SetNumberField(TEXT("cargoWet"),Machine->CargoWet);
+        Row->SetNumberField(TEXT("loadX"),Machine->BedImpact.X);
+        Row->SetNumberField(TEXT("loadY"),Machine->BedImpact.Y);
         Row->SetNumberField(TEXT("rolled"), Machine->RolledSide);
         TArray<TSharedPtr<FJsonValue>> Cargo;
         for (const double Volume : Machine->Cargo.Volumes)
@@ -1504,6 +1604,9 @@ bool AMudOperator::RestoreProgress()
         double Heading, Articulation, Boom, Stick, Curl, BucketTilt, Swing, Blade, BladeYaw;
         int32 RolledSide;
         Earthwork::Load Cargo;
+        MachineFinish::State Finish{};
+        double CargoWet=0;
+        FVector2D Impact=FVector2D(.5,0);
     };
     TArray<FRestore> Machines;
     const auto ValidPosition = [this](FVector2D Point)
@@ -1515,7 +1618,7 @@ bool AMudOperator::RestoreProgress()
         const TSharedPtr<FJsonObject>* Row;
         const TArray<TSharedPtr<FJsonValue>>* Cargo;
         FRestore Entry{};
-        if (!(*Vehicles)[Id]->TryGetObject(Row) ||
+        if (!(*Vehicles)[Id]->TryGetObject(Row) || !AMudMachine::ReadFinish(**Row,Entry.Finish) ||
             !(*Row)->TryGetNumberField(TEXT("x"), Entry.XY.X) || !(*Row)->TryGetNumberField(TEXT("y"), Entry.XY.Y) ||
             !ValidPosition(Entry.XY) || !(*Row)->TryGetNumberField(TEXT("heading"), Entry.Heading) ||
             ((*Row)->HasField(TEXT("articulation")) && (!(*Row)->TryGetNumberField(TEXT("articulation"), Entry.Articulation) ||
@@ -1531,6 +1634,13 @@ bool AMudOperator::RestoreProgress()
             Notify(TEXT("Vehicle data in the save is invalid."));
             return false;
         }
+        const auto Optional=[&](const TCHAR* Key,double& Value,double Low,double High)
+        {
+            return !(*Row)->HasField(Key) || ((*Row)->TryGetNumberField(Key,Value) &&
+                FMath::IsFinite(Value) && Value>=Low && Value<=High);
+        };
+        if(!Optional(TEXT("cargoWet"),Entry.CargoWet,0,1) || !Optional(TEXT("loadX"),Entry.Impact.X,0,1) ||
+           !Optional(TEXT("loadY"),Entry.Impact.Y,-1,1)) return false;
         for (int32 M = 0; M < Cargo->Num(); ++M)
         {
             if (!(*Cargo)[M]->TryGetNumber(Entry.Cargo.Volumes[M]) ||
@@ -1584,6 +1694,9 @@ bool AMudOperator::RestoreProgress()
         Machine->BladeYaw = Entry.BladeYaw;
         Machine->RolledSide = Entry.RolledSide;
         Machine->Cargo = Entry.Cargo;
+        Machine->CargoWet=Entry.CargoWet;
+        Machine->BedImpact=Entry.Impact;
+        Machine->RestoreFinish(Entry.Finish);
         Machine->StopWork();
         Machine->RestoreArticulation(Entry.Articulation);
         Machine->bOtherGroup = Machine->bGrade = false;
@@ -1596,6 +1709,7 @@ bool AMudOperator::RestoreProgress()
     ResetFootMotion(FMath::IsFinite(SavedFacing) ? SavedFacing : LookYaw);
     if (!GetMachine())
         LookPitch = -12;
+    else ResetMachineView();
     UpdateCamera();
     bDelivery = bSavedDelivery;
     bFinished = bSavedComplete;
@@ -1604,52 +1718,30 @@ bool AMudOperator::RestoreProgress()
     return true;
 }
 
-void AMudOperator::PerformanceMode()
-{
-    auto* Settings = GEngine->GetGameUserSettings();
-    Settings->SetOverallScalabilityLevel(1);
-    Settings->SetResolutionScaleValueEx(66.67f);
-    Settings->SetFrameRateLimit(120);
-    Settings->SetVSyncEnabled(false);
-    Settings->ApplySettings(false);
-    Notify(TEXT("Performance: TSR at 67% render scale, 120 fps limit."));
-}
+void AMudOperator::PerformanceMode() { ApplyGraphicsPreset(1); }
+void AMudOperator::BalancedMode() { ApplyGraphicsPreset(2); }
+void AMudOperator::QualityMode() { ApplyGraphicsPreset(3); }
 
-void AMudOperator::QualityMode()
+void AMudOperator::ApplyGraphicsPreset(int32 Level)
 {
-    ApplyQualityMode(false);
-}
-
-void AMudOperator::ApplyQualityMode(bool bUseDesktop)
-{
-    auto* Settings = GEngine->GetGameUserSettings();
-    if (bUseDesktop)
-    {
-        Settings->SetFullscreenMode(EWindowMode::WindowedFullscreen);
-        Settings->SetScreenResolution(Settings->GetDesktopResolution());
-    }
-    Settings->SetOverallScalabilityLevel(2);
-    Settings->SetTextureQuality(3);
-    Settings->SetAntiAliasingQuality(3);
+    auto* Settings=GEngine->GetGameUserSettings();
+    const bool High=Level==3, Fast=Level==1;
+    const float Scale=High?100.f:Fast?58.3333f:75.f;
+    Settings->SetOverallScalabilityLevel(Fast?1:2);
+    Settings->SetViewDistanceQuality(High?3:Fast?1:2);
+    Settings->SetFoliageQuality(High?3:Fast?1:2);
+    Settings->SetTextureQuality(Fast?2:3);
+    Settings->SetReflectionQuality(High?3:1);
+    Settings->SetAntiAliasingQuality(Level);
+    Settings->SetShadowQuality(High?2:1);
+    Settings->SetVisualEffectQuality(High?2:Fast?0:1);
+    Settings->SetPostProcessingQuality(High?2:1);
     Settings->SetDynamicResolutionEnabled(false);
-    Settings->SetResolutionScaleValueEx(100);
-    Settings->SetFrameRateLimit(120);
-    Settings->SetVSyncEnabled(false);
-    if (bUseDesktop)
-    {
-        Settings->ApplyResolutionSettings(false);
-        Settings->ApplyNonResolutionSettings();
-    }
-    else
-        Settings->ApplySettings(false);
-    const FIntPoint Resolution = Settings->GetFullscreenMode() == EWindowMode::WindowedFullscreen ?
-        Settings->GetDesktopResolution() : Settings->GetScreenResolution();
-    const auto* ScreenPercentage = IConsoleManager::Get().FindConsoleVariable(TEXT("r.ScreenPercentage"));
-    const auto* Anisotropy = IConsoleManager::Get().FindConsoleVariable(TEXT("r.MaxAnisotropy"));
-    UE_LOG(LogTemp, Display, TEXT("Mud quality mode: %dx%d output, %.0f%% render scale, anisotropy %d"),
-        Resolution.X, Resolution.Y, ScreenPercentage ? ScreenPercentage->GetFloat() : 0,
-        Anisotropy ? Anisotropy->GetInt() : 0);
-    Notify(FString::Printf(TEXT("Quality: %d x %d, 100%% render scale."), Resolution.X, Resolution.Y));
+    Settings->SetResolutionScaleValueEx(Scale);
+    // Keep the window, VSync and frame-rate limit chosen by the player.
+    Settings->ApplyNonResolutionSettings();
+    Settings->SaveSettings();
+    Notify(FString::Printf(TEXT("%s  |  TSR %.1f%%"),High?TEXT("Quality"):Fast?TEXT("Performance"):TEXT("Balanced"),Scale));
 }
 
 void AMudOperator::ToggleFullscreen()
@@ -1726,6 +1818,7 @@ void AMudOperator::SetupPlayerInputComponent(UInputComponent* Input)
     Input->BindAction(TEXT("Service"), IE_Pressed, this, &AMudOperator::Service);
     Input->BindAction(TEXT("Save"), IE_Pressed, this, &AMudOperator::Save);
     Input->BindAction(TEXT("Load"), IE_Pressed, this, &AMudOperator::Load);
+    Input->BindAction(TEXT("Balanced"), IE_Pressed, this, &AMudOperator::BalancedMode);
     Input->BindAction(TEXT("Performance"), IE_Pressed, this, &AMudOperator::PerformanceMode);
     Input->BindAction(TEXT("Quality"), IE_Pressed, this, &AMudOperator::QualityMode);
     Input->BindAction(TEXT("Fullscreen"), IE_Pressed, this, &AMudOperator::ToggleFullscreen);
@@ -1931,7 +2024,7 @@ void AMudHUD::DrawHUD()
                     (Machine->Kind == EMudMachine::Loader ? TEXT("LMB up/down  Lift    LMB left/right or RMB up/down  Bucket") : TEXT("Mouse  Look around")));
             Label(MouseHelp, Text, W - 353, H - 101);
             Label(TEXT("C  Camera     9  Survey     Backspace  Recover"), Text, W - 353, H - 80);
-            Label(TEXT("F5 / F9  Save / load    F7 / F8  Graphics"), Text, W - 353, H - 59);
+            Label(TEXT("F5/F9 Save/load   F4/F7/F8 Graphics"), Text, W - 353, H - 59);
             Label(TEXT("F1  Controls     F6  Fullscreen     Esc  Menu"), Muted, W - 353, H - 39);
         }
     }

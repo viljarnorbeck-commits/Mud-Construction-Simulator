@@ -3,6 +3,7 @@
 #include "MudMachine.h"
 #include "EngineUtils.h"
 #include "Components/StaticMeshComponent.h"
+#include "Components/HierarchicalInstancedStaticMeshComponent.h"
 #include "Dom/JsonObject.h"
 #include "Engine/World.h"
 #include "Misc/CommandLine.h"
@@ -55,18 +56,27 @@ void AMudWorldValidation::Tick(float Dt)
     const auto RootSoil=Terrain->Excavate(L.XY,.49,10,Terrain->Height(L.XY)-1.3);
     Terrain->Deposit(L.XY+FVector2D(4,0),.9,RootSoil);
     const bool Undercut=L.Body&&L.bFallen;
-    bool Blocks=false,Restored=false;
+    bool Blocks=false,Restored=false,RootClear=false;
     if(S.Body)
     {
         const FVector P=S.Body->GetComponentLocation();
         Blocks=Terrain->HitsTree(FVector2D(P.X,P.Y)/100,1.0,false);
+        // Move only the log, test the original root and return it before the disk round trip.
+        S.Body->SetWorldLocation(P+FVector(0,0,2000),false,nullptr,ETeleportType::TeleportPhysics);
+        FTransform Stem,Crown;
+        const auto* Proxy=Terrain->TreeContacts.FindRef(Small);
+        RootClear=!Terrain->HitsTree(S.XY,.35,false) && (!Proxy||!Proxy->IsCollisionEnabled()) &&
+            Terrain->Trunks->GetInstanceTransform(Small,Stem) && Stem.GetScale3D().X<.01 &&
+            Terrain->CrownMesh(S)->GetInstanceTransform(S.CrownIndex,Crown) && Crown.GetScale3D().X<.01;
+        S.Body->SetWorldLocation(P,false,nullptr,ETeleportType::TeleportPhysics);
         auto Saved=Terrain->SaveTerrain();FString Json,ReadBack;
         const FString Path=FPaths::ProjectSavedDir()/TEXT("HighlandsValidation.json");
         TSharedPtr<FJsonObject> Loaded;
         if(FJsonSerializer::Serialize(Saved,TJsonWriterFactory<>::Create(&Json))&&FFileHelper::SaveStringToFile(Json,*Path)&&
             FFileHelper::LoadFileToString(ReadBack,*Path)&&FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(ReadBack),Loaded)&&
             Terrain->RestoreTerrain(Loaded)&&Terrain->Trees[Small].Body)
-            Restored=FVector::Distance(P,Terrain->Trees[Small].Body->GetComponentLocation())<.01&&Terrain->Trees[Large].Body;
+            Restored=FVector::Distance(P,Terrain->Trees[Small].Body->GetComponentLocation())<.01&&Terrain->Trees[Large].Body &&
+                Terrain->HitsTree(FVector2D(P.X,P.Y)/100,1.0,false);
         if(Loaded){Loaded->SetStringField(TEXT("worldId"),TEXT("incorrect-world"));Restored&=!Terrain->RestoreTerrain(Loaded);}
     }
     FHitResult Hit;const FVector2D XY(Terrain->Start.X,Terrain->Start.Y);
@@ -78,7 +88,8 @@ void AMudWorldValidation::Tick(float Dt)
     const bool Mobility=TestMobility();
     const bool Earthwork=TestGeneratedEarthwork();
     const bool Dozer=TestDozerMechanics();
-    Finish(Fallen&&Resisted&&Undercut&&Blocks&&Restored&&Collision&&Mobility&&Earthwork&&Dozer);
+    UE_LOG(LogTemp,Display,TEXT("Fallen tree original root clear, both standing meshes hidden: %d"),RootClear);
+    Finish(Fallen&&Resisted&&Undercut&&Blocks&&Restored&&RootClear&&Collision&&Mobility&&Earthwork&&Dozer);
 }
 
 bool AMudWorldValidation::TestDozerMechanics()

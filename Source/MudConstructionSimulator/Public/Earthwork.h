@@ -222,7 +222,8 @@ public:
     }
 
     template<class CellAt, class MoistureAt, class Changed>
-    double Step(double Dt, size_t Budget, CellAt&& At, MoistureAt&& Moisture, Changed&& Update)
+    double Step(double Dt, size_t Budget, CellAt&& At, MoistureAt&& Moisture, Changed&& Update,
+                const float* SettledBed = nullptr)
     {
         if(Dt<=0)return 0;
         Clock+=Dt;
@@ -246,7 +247,12 @@ public:
             for(int DY=-1;DY<=1;++DY)for(int DX=-1;DX<=1;++DX) {
                 if((!DX&&!DY)||X+DX<0||X+DX>=Size||Y+DY<0||Y+DY>=Size)continue;
                 const int To=From+DY*Size+DX;
-                const double Limit=Grade*(DX&&DY?1.4142135623730951:1.)+Cohesion;
+                double Limit=Grade*(DX&&DY?1.4142135623730951:1.)+Cohesion;
+                // The in-situ bank was supporting its original relief before
+                // this contact. Only a cut below its toe or fresh overburden
+                // can destabilise it. Loose stockpiles are excluded from Bed.
+                if(SettledBed)
+                    Limit=std::max(Limit,double(SettledBed[From])-std::max(double(SettledBed[To]),At(To).Height()));
                 const double Excess=At(From).Height()-At(To).Height()-Limit;
                 if(Excess>.004){Exits[Count++]={To,Limit,Excess};Weight+=Excess;Maximum=std::max(Maximum,Excess);}
             }

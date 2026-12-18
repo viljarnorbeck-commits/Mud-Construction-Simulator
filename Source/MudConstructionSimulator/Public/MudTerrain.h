@@ -77,7 +77,8 @@ public:
     Earthwork::Load SweepCut(FVector From, FVector To, FVector2D Across, FVector2D Reach, double Amount,
         FVector2D Slopes = FVector2D::ZeroVector);
     void Deposit(FVector2D XY, double Radius, const Earthwork::Load& Load);
-    void Pour(FVector Origin, FVector Direction, double Radius, const Earthwork::Load& Load);
+    void Pour(FVector Origin, FVector Direction, double Radius, const Earthwork::Load& Load, double Moisture = -1, double FlowVariation = 0);
+    void ContactSpray(FVector2D XY, FVector2D Direction, double Speed, double Slip, double Dose);
     void AdvancePours(double Dt);
     void RegisterMaterialReceiver(AMudMachine& Machine);
     void AdvanceSoil(double Dt);
@@ -123,17 +124,20 @@ public:
 
 private:
     friend class AMudWorldValidation;
+    friend class AMudMaterialReview;
     // Keep quarter-metre detail, but bound each local mesh/collision upload to
     // 32 m instead of rebuilding attributes for an entire 64 m square.
     static constexpr int32 TileSize = 32;
-    static constexpr int32 CrownTiers = 3;
     static constexpr int32 RubbleRadius = 36;
     static constexpr double CreekMargin = 5.0;
+    static constexpr double RiverMargin = 12.0;
     struct FTree
     {
         FVector2D XY;
         FTransform Trunk;
-        FTransform Crown[CrownTiers];
+        FTransform Crown;
+        int32 CrownIndex=0;
+        bool bSpruce=false;
         bool bRemoved = false;
         bool bFallen = false;
         TreePhysics::Root Root;
@@ -147,6 +151,7 @@ private:
         FTransform Transform;
         int32 Cell;
         bool bHidden = false;
+        float Offset=0;
     };
     struct FSpill
     {
@@ -172,7 +177,29 @@ private:
         FVector Velocity;
         double Radius;
         Earthwork::Load Mass;
+        double Wet = 0;
     };
+    struct FContactMote
+    {
+        FVector Point, Velocity;
+        FLinearColor Tint;
+        double Age, Lifetime, Width;
+        bool Water, Dust;
+    };
+    TArray<FContactMote> Motes;
+    struct FTreadPrint
+    {
+        FVector2D XY, Along;
+        double Z, Width, Scrub, Strength, Time;
+        bool Belt;
+    };
+    TArray<FTreadPrint> Prints;
+    UPROPERTY() TObjectPtr<UProceduralMeshComponent> PrintMesh;
+    double PrintTime=0, NextPrint=0;
+    void DrawPrints(double Dt);
+    UPROPERTY() TObjectPtr<UProceduralMeshComponent> ContactMesh;
+    FRandomStream ContactNoise{3819};
+    void DrawContacts(double Dt);
 
     int32 Samples = 0;
     int32 TilesPerSide = 0;
@@ -180,8 +207,14 @@ private:
     FString WorldId;
     struct FGeology { FVector2D XY, Radii; Earthwork::Material Type; double Depth; };
     TArray<FGeology> Geology;
-    struct FBoulder { FVector2D XY; double Radius; };
+    struct FBoulder { FVector2D XY; double Radius; double Base; };
     TArray<FBoulder> Boulders;
+    TSet<int32> DirtyRocks;
+    void RefreshRocks();
+    struct FSiteFootprint { FVector2D Center, Half; };
+    TArray<FSiteFootprint> SiteFootprints;
+    UPROPERTY() TArray<TObjectPtr<USceneComponent>> SiteAnchors;
+    bool bSitesDirty=false;
     UPROPERTY() TArray<TObjectPtr<AActor>> FallenActors;
     UPROPERTY() TObjectPtr<UHierarchicalInstancedStaticMeshComponent> BoulderMesh;
     TSet<int32> BentTrees;
@@ -189,13 +222,30 @@ private:
     TMultiMap<int32,int32> BoulderTiles;
     bool bRestoringTerrain=false;
     void UpdateTreeSupport(int32 Cell);
-    int32 CrownInstancesPerTree = CrownTiers;
     TArray<float> Original;
     TArray<float> Heights;
-    mutable TMap<int32, float> SurfaceHalfSamples;
+    TArray<float> SettledBed;
+    // Direct-mapped 4 m pages. Tags prevent a distant sample from being
+    // mistaken for a nearby one. At most 16 MiB of sample data per valley.
+    struct FSamplePage { int32 Tag=INDEX_NONE; uint16 Valid[16]; float Values[16*16]; };
+    mutable TArray<FSamplePage> SurfacePages;
+    TSet<int32> QueuedCells;
+    void InvalidateSamples(int32 X,int32 Y);
+    void BuildHorizon();
+    TArray<FVector2D> WorkPads;
     double SurfaceSample(int32 X, int32 Y) const;
     TArray<FRiverSample> River;
     TArray<FRiverSample> Creek;
+    struct FWaterPatch { bool bCreek; int32 First,Last; };
+    TArray<FWaterPatch> WaterPatches;
+    TMultiMap<int32,int32> WaterTiles;
+    TSet<int32> DirtyWater;
+    TArray<FBox2D> WaterBounds;
+    TMap<int32,FBox2D> ChangedBeds;
+    UPROPERTY() TArray<TObjectPtr<UProceduralMeshComponent>> WaterMeshes;
+    void UpdateWaterPatch(int32 Id,bool bCreate);
+    double WaterLevel(FVector2D XY) const;
+    double ChannelLevel(const FRiverSample& Row,FVector2D XY,bool bCreek) const;
     TArray<FMudRoadSurvey> FordSurveys;
     double NextFordSurvey = 0;
     bool bRoadContract = false;
@@ -230,6 +280,9 @@ private:
     UPROPERTY() TObjectPtr<UMaterialInterface> GroundMaterial;
     UPROPERTY() TObjectPtr<UHierarchicalInstancedStaticMeshComponent> Trunks;
     UPROPERTY() TObjectPtr<UHierarchicalInstancedStaticMeshComponent> Crowns;
+    UPROPERTY() TObjectPtr<UHierarchicalInstancedStaticMeshComponent> Spruces;
+    UPROPERTY() TObjectPtr<UStaticMesh> TrunkCollider;
+    UHierarchicalInstancedStaticMeshComponent* CrownMesh(const FTree& Tree) const;
     UPROPERTY() TObjectPtr<UHierarchicalInstancedStaticMeshComponent> Meadow;
     UPROPERTY() TArray<TObjectPtr<UInstancedStaticMeshComponent>> Spoil;
     UPROPERTY() TArray<TObjectPtr<UInstancedStaticMeshComponent>> GroundRubble;

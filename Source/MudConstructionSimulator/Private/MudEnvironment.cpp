@@ -5,6 +5,11 @@
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 
+UHierarchicalInstancedStaticMeshComponent* AMudTerrain::CrownMesh(const FTree& Tree) const
+{
+    return Tree.bSpruce ? Spruces.Get() : Crowns.Get();
+}
+
 void AMudTerrain::UpdateTreeSupport(int32 Cell)
 {
     if(bRestoringTerrain)return;
@@ -21,7 +26,7 @@ void AMudTerrain::UpdateTreeSupport(int32 Cell)
 void AMudTerrain::BendTree(int32 Id)
 {
     auto& Tree = Trees[Id];
-    const FVector Base(Tree.XY.X*100,Tree.XY.Y*100,Height(Tree.XY)*100);
+    const FVector Base=Tree.Trunk.GetLocation()-FVector(0,0,Tree.Root.Height*50);
     const FQuat Q(FVector(-Tree.BendDirection.Y,Tree.BendDirection.X,0),Tree.Root.Angle);
     const auto Bend = [&](FTransform Pose)
     {
@@ -29,8 +34,8 @@ void AMudTerrain::BendTree(int32 Id)
         Pose.SetRotation(Q*Pose.GetRotation()); return Pose;
     };
     Trunks->UpdateInstanceTransform(Id,Bend(Tree.Trunk),false,true,true);
-    for(int32 Tier=0;Tier<CrownInstancesPerTree;++Tier)
-        Crowns->UpdateInstanceTransform(Id*CrownInstancesPerTree+Tier,Bend(Tree.Crown[Tier]),false,true,true);
+    CrownMesh(Tree)->UpdateInstanceTransform(Tree.CrownIndex,Bend(Tree.Crown),false,true,true);
+    if(auto* Proxy=TreeContacts.FindRef(Id)) Proxy->SetWorldTransform(Bend(Tree.Trunk));
 }
 
 void AMudTerrain::ActivateTree(int32 Id)
@@ -38,16 +43,15 @@ void AMudTerrain::ActivateTree(int32 Id)
     auto& Tree=Trees[Id];
     if(Tree.Body)return;
     HideTree(Id); Tree.bFallen=true; Tree.Root.Broken=true; BentTrees.Remove(Id);
-    if(auto* Proxy=TreeContacts.FindRef(Id))Proxy->SetCollisionEnabled(ECollisionEnabled::NoCollision);
     // Only trees within reach of an activated trunk need native static-body proxies.
     TSet<int32> Tiles;
-    for(double X:{-18.0,18.0})for(double Y:{-18.0,18.0})Tiles.Add(TileIndex(Tree.XY.X+X,Tree.XY.Y+Y));
+    for(double X:{-18.0,0.,18.0})for(double Y:{-18.0,0.,18.0})Tiles.Add(TileIndex(Tree.XY.X+X,Tree.XY.Y+Y));
     for(int32 Tile:Tiles)for(auto It=TreeTiles.CreateConstKeyIterator(Tile);It;++It)
     {
         const int32 OtherId=It.Value();const auto& Other=Trees[OtherId];
         if(Other.bRemoved||TreeContacts.Contains(OtherId)||FVector2D::Distance(Other.XY,Tree.XY)>18)continue;
         auto* Proxy=NewObject<UStaticMeshComponent>(this);
-        Proxy->SetupAttachment(RootComponent);Proxy->SetStaticMesh(Trunks->GetStaticMesh());
+        Proxy->SetupAttachment(RootComponent);Proxy->SetStaticMesh(TrunkCollider);
         Proxy->SetRelativeTransform(Other.Trunk);Proxy->SetVisibility(false);
         Proxy->SetCollisionProfileName(TEXT("BlockAll"));Proxy->RegisterComponent();TreeContacts.Add(OtherId,Proxy);
     }
@@ -55,8 +59,8 @@ void AMudTerrain::ActivateTree(int32 Id)
     FallenActors.Add(Actor);
     auto* Body=NewObject<UStaticMeshComponent>(Actor);
     Actor->SetRootComponent(Body);
-    Body->SetStaticMesh(Trunks->GetStaticMesh());
-    Body->SetMaterial(0,Trunks->GetMaterial(0));
+    Body->SetStaticMesh(TrunkCollider);
+    Body->SetVisibility(false);
     Body->SetCollisionProfileName(TEXT("PhysicsActor"));
     Body->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
     Body->SetWorldTransform(Tree.Trunk);
@@ -68,7 +72,7 @@ void AMudTerrain::ActivateTree(int32 Id)
     Body->SetLinearDamping(0.9); Body->SetAngularDamping(1.8);
     Body->SetPhysicsMaxAngularVelocityInDegrees(100);
     Body->SetUseCCD(true);Body->SetMaxDepenetrationVelocity(NAME_None,200);
-    const FVector Base(Tree.XY.X*100,Tree.XY.Y*100,Height(Tree.XY)*100);
+    const FVector Base=Tree.Trunk.GetLocation()-FVector(0,0,Tree.Root.Height*50);
     const auto AddPart=[&](UStaticMesh* Mesh,UMaterialInterface* Material,FTransform Pose,bool Collision)
     {
         auto* Part=NewObject<UStaticMeshComponent>(Actor);
@@ -79,20 +83,24 @@ void AMudTerrain::ActivateTree(int32 Id)
         Part->RegisterComponent();
         Part->AttachToComponent(Body,FAttachmentTransformRules(EAttachmentRule::KeepWorld,true));
     };
-    for(int32 Tier=0;Tier<CrownInstancesPerTree;++Tier)
-        AddPart(Crowns->GetStaticMesh(),Crowns->GetMaterial(0),Tree.Crown[Tier],false);
+    AddPart(Trunks->GetStaticMesh(),Trunks->GetMaterial(0),Tree.Trunk,false);
+    AddPart(CrownMesh(Tree)->GetStaticMesh(),CrownMesh(Tree)->GetMaterial(0),Tree.Crown,false);
     // Two welded major limbs share the trunk body. Twigs and foliage are cosmetic.
     for(double Side:{-1.0,1.0})
     {
         const FVector A=Base+FVector(0,0,Tree.Root.Height*55);
         const FVector B=A+FVector(Side*Tree.Root.Height*15,0,Tree.Root.Height*8);
         const FVector Span=B-A;
-        AddPart(Trunks->GetStaticMesh(),Trunks->GetMaterial(0),
+        AddPart(TrunkCollider,Trunks->GetMaterial(0),
             FTransform(FQuat::FindBetweenNormals(FVector::UpVector,Span.GetSafeNormal()),(A+B)*.5,
                 FVector(Tree.Root.Diameter*.32,Tree.Root.Diameter*.32,Span.Size()/100)),true);
     }
     Body->SetMassOverrideInKg(NAME_None,Tree.Root.MassKg(),true);
     const FVector Direction(Tree.BendDirection.X,Tree.BendDirection.Y,0);
+    const FQuat Tilt(FVector::CrossProduct(FVector::UpVector,Direction).GetSafeNormal(UE_SMALL_NUMBER,FVector::RightVector),
+                     FMath::Min(Tree.Root.Angle,.35));
+    Body->SetWorldLocationAndRotation(Base+Tilt.RotateVector(Tree.Trunk.GetLocation()-Base),Tilt,
+        false,nullptr,ETeleportType::TeleportPhysics);
     Body->AddImpulseAtLocation(Direction*Tree.Root.MassKg()*80,Base+FVector(0,0,Tree.Root.Height*70));
 }
 
@@ -101,8 +109,9 @@ void AMudTerrain::PushTrees(FVector2D XY,double Radius,FVector2D Direction,doubl
     Direction=Direction.GetSafeNormal();
     if(Direction.IsNearlyZero()||ForceN<=0||Dt<=0)return;
     TSet<int32> Tiles;
-    for(int32 Y=TileIndex(0,XY.Y-Radius)/TilesPerSide;Y<=TileIndex(0,XY.Y+Radius)/TilesPerSide;++Y)
-        for(int32 X=TileIndex(XY.X-Radius,0);X<=TileIndex(XY.X+Radius,0);++X)Tiles.Add(Y*TilesPerSide+X);
+    const double Range=Radius+.5;
+    for(int32 Y=TileIndex(0,XY.Y-Range)/TilesPerSide;Y<=TileIndex(0,XY.Y+Range)/TilesPerSide;++Y)
+        for(int32 X=TileIndex(XY.X-Range,0);X<=TileIndex(XY.X+Range,0);++X)Tiles.Add(Y*TilesPerSide+X);
     TArray<int32> Contacts;
     for(int32 Tile:Tiles)for(auto It=TreeTiles.CreateConstKeyIterator(Tile);It;++It)
     {
@@ -208,6 +217,11 @@ bool AMudTerrain::RestoreEnvironment(const FJsonObject& Data,bool ValidateOnly)
         }
     }
     if(ValidateOnly)return true;
+    for(int32 Id:BentTrees)
+    {
+        auto& T=Trees[Id];
+        if(!T.bRemoved){ T.Root.Angle=0; BendTree(Id); }
+    }
     for(AActor* Actor:FallenActors)Actor->Destroy();FallenActors.Reset();BentTrees.Reset();
     for(const auto& Proxy:TreeContacts)Proxy.Value->DestroyComponent();TreeContacts.Reset();
     for(auto& T:Trees){T.Body=nullptr;T.bFallen=false;T.Root.Angle=T.Root.Rate=0;T.Root.Broken=false;}

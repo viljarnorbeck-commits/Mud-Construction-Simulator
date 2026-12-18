@@ -1,4 +1,5 @@
 #include "MudMaterialReview.h"
+#include "MudDaylight.h"
 #include "MudTerrain.h"
 #include "MudMachine.h"
 #include "LoaderRig.h"
@@ -15,6 +16,9 @@
 #include "Misc/FileHelper.h"
 #include "Misc/Parse.h"
 #include "UnrealClient.h"
+#if WITH_EDITOR
+#include "AssetCompilingManager.h"
+#endif
 
 AMudMaterialReview::AMudMaterialReview()
 {
@@ -38,6 +42,27 @@ void AMudMaterialReview::Initialize(AMudTerrain& Ground,const TArray<AMudMachine
 {
     Terrain=&Ground; Fleet=Machines;
     FParse::Value(FCommandLine::Get(),TEXT("MudMaterialReview="),Folder);
+    bGroundReview=FParse::Param(FCommandLine::Get(),TEXT("MudGroundReview"));
+    bEnvironmentReview=FParse::Param(FCommandLine::Get(),TEXT("MudEnvironmentReview"));
+    bFinishReview=FParse::Param(FCommandLine::Get(),TEXT("MudFinishReview"));
+    bWorkReview=FParse::Param(FCommandLine::Get(),TEXT("MudWorkReview"));
+    bFleetReview=bWorkReview||bFinishReview||FParse::Param(FCommandLine::Get(),TEXT("MudFleetReview"));
+    bFleetFilm=FParse::Param(FCommandLine::Get(),TEXT("MudFleetFilm"));
+    bVisualReview=bFleetReview||bGroundReview||bEnvironmentReview||FParse::Param(FCommandLine::Get(),TEXT("MudVisualReview"));
+    if(bVisualReview)
+    {
+        // Same daylight as play. No diagnostic fill light.
+        IFileManager::Get().MakeDirectory(*Folder,true);
+        auto* PC=GetWorld()->GetFirstPlayerController();
+        PC->SetViewTarget(this);
+        if(auto* HUD=PC->GetHUD()) HUD->bShowHUD=false;
+        MudDaylight::Apply(Camera->PostProcessSettings);
+        IConsoleManager::Get().FindConsoleVariable(TEXT("r.ScreenPercentage"))->Set(100.f,ECVF_SetByCode);
+#if WITH_EDITOR
+        FAssetCompilingManager::Get().FinishAllCompilation();
+#endif
+        return;
+    }
     bDozerReview=FParse::Param(FCommandLine::Get(),TEXT("MudDozerReview"));
     bTerrainReview=FParse::Param(FCommandLine::Get(),TEXT("MudTerrainReview"));
     bSoftSoilReview=FParse::Param(FCommandLine::Get(),TEXT("MudSoftSoilReview"));
@@ -99,6 +124,12 @@ void AMudMaterialReview::Initialize(AMudTerrain& Ground,const TArray<AMudMachine
 void AMudMaterialReview::Tick(float Dt)
 {
     Super::Tick(Dt); ++Frame;
+    if(bWorkReview){ReviewWork();return;}
+    if(bFinishReview){ReviewFinish();return;}
+    if(bFleetReview){ReviewFleet();return;}
+    if(bEnvironmentReview){ReviewEnvironment();return;}
+    if(bGroundReview){ReviewGround();return;}
+    if(bVisualReview){ReviewVisuals();return;}
     if(bSoftSoilReview){if(Frame>400&&Frame<850)WorkTimings.Add(Dt*1000.);ReviewSoftSoil();return;}
     if(bTerrainReview){ReviewTerrain();return;}
     Terrain->UpdateTiles(Center);
@@ -140,6 +171,200 @@ void AMudMaterialReview::Tick(float Dt)
         FFileHelper::SaveStringToFile(WorkStats,*(Folder/TEXT("work-timings.csv")));
         FPlatformMisc::RequestExit(false);
     }
+}
+
+void AMudMaterialReview::ReviewGround()
+{
+    const TCHAR* Names[]={TEXT("dry"),TEXT("work"),TEXT("wet"),TEXT("pit"),TEXT("valley"),
+        TEXT("minerals"),TEXT("tipped"),TEXT("cut"),TEXT("released"),TEXT("graded"),TEXT("travel")};
+    constexpr int32 Frames=12;
+    const bool bPilesOnly=FParse::Param(FCommandLine::Get(),TEXT("MudPilesOnly"));
+    const int32 Stage=bPilesOnly?5:(Frame-1)/Frames, Local=(Frame-1)%Frames;
+    if(Stage>=UE_ARRAY_COUNT(Names)||(bPilesOnly&&Frame>Frames)){FPlatformMisc::RequestExit(false);return;}
+    auto* Truck=Fleet[3];
+    auto* Dozer=Fleet[0];
+    constexpr double Step=1./60;
+    const FVector2D Lane(160,1616);
+    if(Local==0)
+    {
+        Camera->SetFieldOfView(Stage==1||Stage==3?80.f:60.f);
+        if(Stage==0)
+        {
+            Center=Dozer->Position+FVector2D(6,-1);
+            View({1.6,-1.2,.82},{0,0,.03});
+        }
+        else if(Stage==1)
+        {
+            Center=Fleet[1]->Position;
+            const FVector Focus(1.8,0,2.1);
+            View(Focus-FRotator(-27,-55,0).Vector()*12,Focus);
+        }
+        else if(Stage<=4)
+        {
+            Center={410,1540};
+            if(Stage==2) View({-1.6,-1.2,.94},{0,0,0});
+            if(Stage==3) View({-9,-6,6},{2,0,0});
+            if(Stage==4) View({-68,-53,43},{22,11,0});
+        }
+        else if(Stage==5)
+        {
+            Center=Lane+FVector2D(0,-10);
+            for(int32 I=0;I<3;++I)
+            {
+                Earthwork::Load Sample;
+                const Earthwork::Material Types[]={Earthwork::Material::Sand,Earthwork::Material::Clay,Earthwork::Material::Rock};
+                Sample.Add(Types[I],3.);
+                Terrain->Deposit(Center+FVector2D(3*I-3,0),1.35,Sample);
+            }
+            for(int32 I=0;I<240;++I) Terrain->AdvanceSoil(Step);
+            View({0,-7,3},{0,0,.45});
+        }
+        else if(Stage<=9)
+        {
+            Center=Lane;
+            if(Stage==6)
+            {
+                Truck->Position=Lane+FVector2D(5,0);
+                Truck->Heading=0;
+                Truck->Cargo.Add(Earthwork::Material::Gravel,9.);
+                Truck->UpdatePose(*Terrain);
+                Truck->ToggleUnload();
+                SoilMass=Terrain->MaterialBalance();
+                for(auto* M:Fleet) SoilMass+=M->Cargo.Mass();
+            }
+            else
+            {
+                if(Stage==7)
+                {
+                    Truck->Position+=FVector2D(24,0);
+                    Truck->UpdatePose(*Terrain);
+                    Dozer->Position=Lane-FVector2D(8,0);
+                    Dozer->Heading=0;
+                    Dozer->UpdatePose(*Terrain);
+                    Dozer->ToggleTool();
+                }
+                else if(Stage==8) Dozer->ChangeGroup();
+                else if(Stage==9)
+                {
+                    // Back out of the discharged wedge before surveying a fresh grade.
+                    const double StartX=Dozer->Position.X;
+                    for(int32 I=0;I<180 && Dozer->Position.X>StartX-3.;++I)
+                    {
+                        Dozer->Drive(Step,-.8,0,false,*Terrain,Fleet);
+                        Dozer->Work(Step,0,0,*Terrain,Fleet);
+                        Terrain->AdvancePours(Step);
+                        Terrain->AdvanceSoil(Step);
+                    }
+                    UE_LOG(LogTemp,Display,TEXT("Ground review reverse %.3f m"),StartX-Dozer->Position.X);
+                    if(!Dozer->bGrade) Dozer->ChangeGroup();
+                    if(!Dozer->bTool) Dozer->ToggleTool();
+                }
+            }
+            // Advance the same controls and solver at 60 Hz independently of GPU readback.
+            const int32 Steps=Stage==6?600:Stage==7?235:Stage==8?320:410;
+            double Graded=0;
+            for(int32 I=0;I<Steps;++I)
+            {
+                if(Stage==6) Truck->Work(Step,0,0,*Terrain,Fleet);
+                else
+                {
+                    const bool Lift=Stage==8&&I>=225;
+                    Dozer->Drive(Step,Lift?0.:Stage==9?1.:.72,0,Lift,*Terrain,Fleet);
+                    Dozer->Work(Step,Lift?1.:0.,0,*Terrain,Fleet);
+                    if(Stage==9) Graded+=Dozer->LastWorkVolume;
+                    DozerPeak=FMath::Max(DozerPeak,Dozer->Cargo.Volume());
+                }
+                Terrain->AdvancePours(Step);
+                Terrain->AdvanceSoil(Step);
+            }
+            Truck->UpdatePose(*Terrain);
+            Dozer->UpdatePose(*Terrain);
+            double Balance=Terrain->MaterialBalance()-SoilMass;
+            for(auto* M:Fleet) Balance+=M->Cargo.Mass();
+            UE_LOG(LogTemp,Display,TEXT("Ground work %s truck %.4f blade %.4f peak %.4f x %.2f grade %.6f mass error %.8f"),
+                Names[Stage],Truck->Cargo.Volume(),Dozer->Cargo.Volume(),DozerPeak,Dozer->Position.X,Graded,Balance);
+            if(FMath::Abs(Balance)>.001 || Truck->Cargo.Volume()>.001 || (Stage==7&&DozerPeak<.2) ||
+               (Stage==9&&Graded<.001))
+                UE_LOG(LogTemp,Error,TEXT("Ground review failed at %s"),Names[Stage]);
+            if(Stage==6) View({-5,-8,4.7},{1,0,.2});
+            else View({5,-10,5.8},{1,0,.6});
+        }
+        else Center=Lane;
+        for(int32 I=0;I<48;++I) Terrain->UpdateTiles(Center);
+        Camera->NotifyCameraCut();
+        UE_LOG(LogTemp,Display,TEXT("Ground review %s %s wet %.3f height %.3f"),*Terrain->GetWorldId(),Names[Stage],
+            Terrain->Wetness(Center),Terrain->Height(Center));
+    }
+    if(Stage==10)
+    {
+        const double X=(Local-8)*.055;
+        View({X,-3,1.9},{X,0,.1});
+        if(Local==7||Local==9)
+            FScreenshotRequest::RequestScreenshot(Folder/(Local==7?TEXT("travel-a.png"):TEXT("travel-b.png")),false,false);
+    }
+    Terrain->UpdateTiles(Center);
+    if(Local==8) FScreenshotRequest::RequestScreenshot(Folder/(FString(Names[Stage])+TEXT(".png")),false,false);
+}
+
+void AMudMaterialReview::ReviewVisuals()
+{
+    constexpr int32 FramesPerView=16;
+    const TCHAR* Names[]={TEXT("work"),TEXT("ground"),TEXT("dozer"),TEXT("loading"),TEXT("shore")};
+    const int32 Stage=(Frame-1)/FramesPerView;
+    if(Stage>=UE_ARRAY_COUNT(Names)){FPlatformMisc::RequestExit(false);return;}
+    if(Stage!=TerrainStage)
+    {
+        TerrainStage=Stage;
+        Camera->SetFieldOfView(Stage==0?80.f:60.f);
+        if(Stage==0)
+        {
+            Center=Fleet[1]->Position;
+            const FVector Focus(1.8,0,2.1);
+            View(Focus-FRotator(-27,-55,0).Vector()*12,Focus);
+        }
+        else if(Stage==1)
+        {
+            Center=Fleet[0]->Position+FVector2D(6,-1);
+            View({1.6,-1.2,.82},{0,0,.03});
+        }
+        else if(Stage==2)
+        {
+            auto* Dozer=Fleet[0];
+            Center=Dozer->Position;
+            Dozer->Blade=.57-Dozer->BladeLift;
+            Dozer->BladeYaw=-12; Dozer->BucketTilt=4;
+            Dozer->UpdatePose(*Terrain);
+            View({9,-4,2.35},{2.1,0,1.42});
+        }
+        else if(Stage==3)
+        {
+            auto* Loader=Fleet[4]; auto* Hauler=Fleet[2];
+            Center=Loader->Position;
+            Loader->Boom=LoaderRig::MaxBoom; Loader->Curl=-12;
+            Loader->Cargo.Add(Earthwork::Material::Gravel,1.8);
+            Loader->UpdatePose(*Terrain);
+            Hauler->Heading=90; Hauler->UpdatePose(*Terrain);
+            const FVector Bed=Hauler->BedLoadPoint();
+            Hauler->Position+=Center+FVector2D(3.9,0)-FVector2D(Bed.X,Bed.Y);
+            Hauler->UpdatePose(*Terrain);
+            View({-5,-13,6.6},{1.6,0,2.35});
+        }
+        else
+        {
+            if(Terrain->Fords.IsEmpty()){FPlatformMisc::RequestExitWithStatus(false,1);return;}
+            Center=Terrain->Fords.Last();
+            const FVector2D Bank=Center+FVector2D(-14,-6);
+            View({-14,-6,Terrain->Height(Bank)-Terrain->Height(Center)+1.55},{0,8,1.7});
+        }
+        // Resolve local LOD before accumulating TSR history, including after the river jump.
+        for(int32 I=0; I<48; ++I) Terrain->UpdateTiles(Center);
+        Camera->NotifyCameraCut();
+        UE_LOG(LogTemp,Display,TEXT("Visual review %s %s at %s rotation %s"),*Terrain->GetWorldId(),
+            Names[Stage],*Camera->GetComponentLocation().ToString(),*Camera->GetComponentRotation().ToString());
+    }
+    Terrain->UpdateTiles(Center);
+    if(Frame%FramesPerView==FramesPerView-4)
+        FScreenshotRequest::RequestScreenshot(Folder/(FString(Names[Stage])+TEXT(".png")),false,false);
 }
 
 void AMudMaterialReview::ReviewTerrain()

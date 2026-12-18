@@ -41,6 +41,10 @@ constexpr double MinBoom = -29, MaxBoom = 57;
 constexpr double MinCurl = -55, MaxCurl = 38;
 constexpr double MinBucketPitch = -119, MaxBucketPitch = 60;
 constexpr Point LiftBase{5, 100}, LiftRod{145, -2};
+constexpr double LiftBarrel=170, TiltBarrel=148;
+// Keep the coupler inside the welded backing plate, aft of the curved liner.
+constexpr double BackingX=24;
+constexpr double BucketHalfWidth=145;
 
 inline double BucketPitch(double Boom, double Curl)
 {

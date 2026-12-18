@@ -10,57 +10,89 @@ import unreal
 from unreal_materials import ASSETS, FOLDER
 
 
-def pine_canopy():
-    vertices, faces = [], []
-    randomizer = random.Random(495)
-    spokes = 12
-    for tier, (height, radius, rise) in enumerate((
-        (225, 204, 235), (312, 223, 243), (414, 187, 221),
-        (521, 151, 211), (627, 108, 185), (717, 73, 173),
-    )):
-        start = len(vertices)
-        lean_x, lean_y = tier * 5.8, tier * -2.3
-        for spoke in range(spokes):
-            angle = math.tau * (spoke / spokes + tier * 0.113)
-            reach = radius * (0.63 + 0.24 * (spoke % 2) + randomizer.uniform(0, 0.24))
-            vertices.append((lean_x + reach * math.cos(angle), lean_y + reach * math.sin(angle),
-                             height + randomizer.uniform(-29, 18) - (spoke % 2) * 14))
-        for spoke in range(spokes):
-            angle = math.tau * (spoke / spokes + tier * 0.113)
-            vertices.append((lean_x + radius * 0.53 * math.cos(angle), lean_y + radius * 0.53 * math.sin(angle),
-                             height + rise * 0.47 + randomizer.uniform(-14, 16)))
-        tip = len(vertices)
-        vertices.extend(((lean_x + 16, lean_y - 8, height + rise), (lean_x, lean_y, height - 15)))
-        for spoke in range(spokes):
-            next_spoke = (spoke + 1) % spokes
-            outer, next_outer = start + spoke, start + next_spoke
-            inner, next_inner = outer + spokes, next_outer + spokes
-            faces.extend(((outer, next_outer, next_inner), (outer, next_inner, inner),
-                          (inner, next_inner, tip), (next_outer, outer, tip + 1)))
-    return vertices, faces
+def pine_canopy(seed, slender):
+    """Folded, forked boughs. UVs run across and along each spray."""
+    rng = random.Random(seed)
+    vertices, faces, uv = [], [], []
+    def spray(angle, base, span, width, lift, droop, start=0):
+        c, s = math.cos(angle), math.sin(angle)
+        first = len(vertices)
+        bank = rng.uniform(-.45,.45)
+        for t, half in ((0, .08), (.33, 1), (.68, .87), (1, .11)):
+            x = start + span*t
+            z = base + lift*t - droop*t*t
+            for side in (-1, 0, 1):
+                y = width*half*side*rng.uniform(.78, 1.14)
+                vertices.append((c*x-s*y, s*x+c*y, z-abs(y)*.59+bank*y+rng.uniform(-6, 6)))
+                uv.append((.5+.5*side, t))
+        for i in (0, 1, 3, 4, 6, 7):
+            a = first+i
+            faces.extend(((a,a+3,a+1), (a+1,a+3,a+4)))
+    count = 11 if slender else 9
+    for tier in range(count):
+        f = tier/count
+        base = (135 if slender else 223) + (720 if slender else 625)*f
+        radius = (175 if slender else 222)*(1-f)**.66
+        branches = max(4, 9-int(f*4)+rng.randint(-1,1))
+        for branch in range(branches):
+            angle = math.tau*(branch/branches+tier*.382)+rng.uniform(-.13,.13)
+            length = radius*rng.uniform(.74,1.14)
+            z = base+rng.uniform(-24,23)
+            spray(angle,z,length,length*rng.uniform(.31,.43),rng.uniform(62,115)+f*31,
+                  rng.uniform(116,176)-f*84)
+            # Uneven side shoots break the whorls without a solid cone silhouette.
+            if (tier+branch)%2==0:
+                spray(angle+rng.choice((-.37,.37)),z+17,length*.74,length*.23,65,112,length*.19)
+    for i in range(5):
+        spray(i*2.4,805,40,20,165,25)
+    return vertices,faces,uv
+
+
+def rings(profile, sides, seed, stone=False):
+    rng = random.Random(seed)
+    vertices, faces, uv = [], [], []
+    flutes = [rng.uniform(.86,1.10) for _ in range(sides)]
+    for layer,(z,radius) in enumerate(profile):
+        for j in range(sides+1):
+            k = j%sides
+            theta = math.tau*k/sides
+            if j==sides:
+                vertices.append(vertices[-sides])
+            else:
+                r = radius*flutes[k]*rng.uniform(.90 if stone else .975,1.04)
+                if layer==0 and not stone and k%3==0:
+                    r *= 1.48
+                vertices.append((r*math.cos(theta),r*math.sin(theta),
+                                 z+(rng.uniform(-5,5) if stone else 0)))
+            uv.append((j/sides,(z+50)/100))
+            if layer and j:
+                a=len(vertices)-sides-3
+                faces.extend(((a,a+1,a+sides+1),(a+1,a+sides+2,a+sides+1)))
+    last=(len(profile)-1)*(sides+1)
+    for j in range(1,sides-1):
+        faces.extend(((0,j+1,j),(last,last+j,last+j+1)))
+    return vertices,faces,uv
 
 
 def meadow_tuft():
-    vertices, faces = [], []
+    vertices, faces, uv = [], [], []
     rng = random.Random(619)
-    for blade in range(12):
-        angle = blade * 2.4 + rng.uniform(-0.22, 0.22)
-        direction = (math.cos(angle), math.sin(angle))
-        reach = rng.uniform(3, 26)
-        x, y = direction[0] * reach, direction[1] * reach
-        across = (-direction[1], direction[0])
-        height = rng.uniform(18, 46)
-        blade_width = rng.uniform(1.65, 3.1)
+    for blade in range(62):
+        angle = blade*2.4+rng.uniform(-.35,.35)
+        c,s = math.cos(angle),math.sin(angle)
+        reach = rng.uniform(1,32)
+        height = rng.uniform(18,44)*(1-.34*reach/32)
+        width = rng.uniform(.59,1.47)
         start = len(vertices)
-        for fraction, width in ((0, blade_width), (0.56, blade_width * 0.70)):
-            lean = fraction * height * 0.30
-            for side in (-1, 1):
-                vertices.append((x + direction[0] * lean + across[0] * width * side,
-                                 y + direction[1] * lean + across[1] * width * side, fraction * height))
-        vertices.append((x + direction[0] * height * 0.57, y + direction[1] * height * 0.57, height))
-        faces.extend(((start, start + 1, start + 2), (start + 1, start + 3, start + 2),
-                      (start + 2, start + 3, start + 4)))
-    return vertices, faces
+        for t, half in ((0,width),(.58,width*.67)):
+            for side in (-1,1):
+                x = reach+height*.56*t*t
+                vertices.append((x*c-s*side*half,x*s+c*side*half,t*height-5))
+                uv.append(((side+1)*.5,t))
+        vertices.append(((reach+height*.68)*c,(reach+height*.68)*s,height-5))
+        uv.append((.5,1))
+        faces.extend(((start,start+1,start+2),(start+1,start+3,start+2),(start+2,start+3,start+4)))
+    return vertices,faces,uv
 
 
 def spoil_clump():
@@ -147,8 +179,26 @@ def import_mesh(asset_tools, directory, name, mesh, smooth=False):
     if not isinstance(mesh, unreal.StaticMesh):
         raise RuntimeError(f"Could not import mesh {name}")
     bounds = mesh.get_bounding_box()
-    if bounds.max.z < max_height * 0.95 or bounds.max.z > max_height * 1.05 or bounds.min.z < -40:
+    if bounds.max.z < max_height * 0.95 or bounds.max.z > max_height * 1.05 or bounds.min.z < min(z for _, _, z in vertices)-3:
         raise RuntimeError(f"Unexpected orientation or scale for {name}: {bounds}")
+    editor = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
+    if name in ("PineCanopy", "SpruceCanopy", "ValleyTrunk", "ValleyBoulder"):
+        options = unreal.StaticMeshReductionOptions()
+        options.set_editor_property("auto_compute_lod_screen_size", False)
+        levels = []
+        for ratio, screen in ((1.,1.), (.53,.17), (.22,.065)):
+            level = unreal.StaticMeshReductionSettings()
+            level.set_editor_property("percent_triangles", ratio)
+            level.set_editor_property("screen_size", screen)
+            levels.append(level)
+        options.set_editor_property("reduction_settings", levels)
+        editor.set_lods(mesh, options)
+        if editor.get_lod_count(mesh) != 3:
+            raise RuntimeError(f"Missing environment LODs for {name}")
+    if name == "ValleyBoulder":
+        editor.remove_collisions(mesh)
+        if editor.add_simple_collisions(mesh, unreal.ScriptCollisionShapeType.NDOP26) < 0:
+            raise RuntimeError("Missing boulder collision")
     if not ASSETS.save_loaded_asset(mesh, only_if_is_dirty=False):
         raise RuntimeError(f"Could not save mesh {name}")
     unreal.log(f"Terrain mesh verified: {name}, {len(faces)} triangles, {bounds.max.z:.0f} cm high.")
@@ -159,7 +209,12 @@ def build_foliage(asset_tools):
     unreal.SystemLibrary.execute_console_command(None, "Interchange.FeatureFlags.Import.SyncToBrowser 0")
     with tempfile.TemporaryDirectory(prefix="MudFoliage-") as folder:
         directory = Path(folder)
-        import_mesh(asset_tools, directory, "PineCanopy", pine_canopy())
+        import_mesh(asset_tools, directory, "PineCanopy", pine_canopy(495,False))
+        import_mesh(asset_tools, directory, "SpruceCanopy", pine_canopy(913,True))
+        import_mesh(asset_tools, directory, "ValleyTrunk",
+                    rings([(-54,74),(-48,59),(-41,49),(-17,41),(17,26),(40,12),(50,4)],15,30),True)
+        import_mesh(asset_tools, directory, "ValleyBoulder",
+                    rings([(-39,24),(-21,45),(1,50),(20,43),(32,30),(38,14)],11,425,True))
         import_mesh(asset_tools, directory, "MeadowTuft", meadow_tuft())
 
 
