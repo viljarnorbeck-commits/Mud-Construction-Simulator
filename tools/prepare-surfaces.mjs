@@ -10,7 +10,7 @@ const names=['Soil','Mud','Grass','Gravel','Sand','Clay','Rock'];
 const latest=Math.max(fs.statSync(fileURLToPath(new URL('./machine-surfaces.mjs',import.meta.url))).mtimeMs,fs.statSync(fileURLToPath(import.meta.url)).mtimeMs,...names.slice(0,4).map(n=>fs.statSync(path.join(folder,n+'_Color.png')).mtimeMs));
 const derived=new Set(['Sand','Clay','Rock']);
 const outputs=names.flatMap(n=>derived.has(n)?[n+'_Color',n+'_Normal']:[n+'_Color']);
-outputs.push('Machine_Masks','Machine_Normal');
+outputs.push('Machine_Masks','Machine_Normal','Bark_Color','Bark_Normal');
 if(outputs.every(n=>fs.existsSync(path.join(target,n+'.png'))&&fs.statSync(path.join(target,n+'.png')).mtimeMs>=latest)){
  console.log('Prepared surface maps are current.');process.exit(0);
 }
@@ -60,12 +60,50 @@ function grainField(w,h,nx,ny,seed){
  return result;
 }
 const byte=x=>Math.round(Math.max(0,Math.min(255,x)));
+// Central differences wrap in both directions. The positive tangent axes
+// follow increasing UV, including the downwards image Y used by DirectX.
+function reliefNormals(name,w,h,relief){
+ const normal=new Uint8Array(w*h*4);
+ for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+  const i=(y*w+x)*4;
+  const dx=(relief[y*w+(x+w-1)%w]-relief[y*w+(x+1)%w])*.5;
+  const dy=(relief[((y+h-1)%h)*w+x]-relief[((y+1)%h)*w+x])*.5;
+  const z=127.5/Math.hypot(dx,dy,1);
+  normal[i]=byte(127.5+dx*z);normal[i+1]=byte(127.5+dy*z);
+  normal[i+2]=byte(127.5+z);normal[i+3]=255;
+ }
+ write(name+'_Normal',w,h,normal);
+}
+function coniferBark(){
+ const w=1024,h=1024,relief=new Float32Array(w*h),colour=new Uint8Array(w*h*4);
+ const bend=grainField(w,h,12,6,104),plates=grainField(w,h,41,12,933);
+ const cracks=grainField(w,h,25,5,442),scales=grainField(w,h,99,31,837);
+ const fibres=grainField(w,h,308,85,622),chips=grainField(w,h,243,216,894);
+ for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+  const k=y*w+x,i=k*4;
+  // Warp the long grain before splitting it into irregular raised plates.
+  const u=x+9*bend[k]+2.5*plates[k],left=Math.floor(u),fraction=u-left;
+  const a=y*w+(left+w)%w,b=y*w+(left+1+w)%w;
+  const ridge=Math.abs(cracks[a]*(1-fraction)+cracks[b]*fraction+.12*scales[k]);
+  const groove=Math.max(0,1-6.2*ridge);
+  const flake=.49*plates[k]+.34*scales[k]+.17*fibres[k]+.13*chips[k];
+  relief[k]=2.85*flake-4.1*groove+1.6*ridge;
+  const value=26*flake-31*groove+12*bend[k];
+  colour[i]=byte(95+value);
+  colour[i+1]=byte(72+value*.91+6*plates[k]);
+  colour[i+2]=byte(53+value*.70+9*plates[k]);
+  colour[i+3]=byte(208+28*groove-19*flake);
+ }
+ write('Bark_Color',w,h,colour);
+ reliefNormals('Bark',w,h,relief);
+}
+coniferBark();
 function mineral(name,{w,h,pixels},soft,out){
  const rock=name==='Rock',sand=name==='Sand';
  const broad=grainField(w,h,rock?13:24,rock?19:43,817);
  const mid=grainField(w,h,rock?59:86,sand?275:127,352);
  const fine=grainField(w,h,sand?w:749,sand?h:685,713);
- const relief=new Float32Array(w*h),normal=new Uint8Array(out.length);
+ const relief=new Float32Array(w*h);
  for(let k=0;k<relief.length;k++){
   const i=k*4;
   const grit=(pixels[i+1]-soft[i+1])/64;
@@ -77,15 +115,7 @@ function mineral(name,{w,h,pixels},soft,out){
   for(let c=0;c<3;c++)out[i+c]=byte(out[i+c]+detail*(rock?23:sand?12:18));
   out[i+3]=byte(out[i+3]-detail*(rock?20:13));
  }
- for(let y=0;y<h;y++)for(let x=0;x<w;x++){
-  const i=(y*w+x)*4;
-  const dx=(relief[y*w+(x+w-1)%w]-relief[y*w+(x+1)%w])*.5;
-  const dy=(relief[((y+h-1)%h)*w+x]-relief[((y+1)%h)*w+x])*.5;
-  const z=127.5/Math.hypot(dx,dy,1);
-  normal[i]=byte(127.5+dx*z);normal[i+1]=byte(127.5+dy*z);
-  normal[i+2]=byte(127.5+z);normal[i+3]=255;
- }
- write(name+'_Normal',w,h,normal);
+ reliefNormals(name,w,h,relief);
 }
 const scans={};
 for(const [name,source,radius,detail,contrast,tint,roughness] of [

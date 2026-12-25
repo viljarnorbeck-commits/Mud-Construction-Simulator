@@ -1736,6 +1736,7 @@ void AMudTerrain::UpdateTiles(FVector2D Focus)
     }
     RefreshRocks();
     for(int32 Id:DirtyWater) UpdateWaterPatch(Id,false);
+    UpdateBedLight(Focus);
     DirtyWater.Reset(); ChangedBeds.Reset();
     // At a tile corner one edit changes four normal stencils. Finish all local
     // edits together before spending the separate budget for distant LODs.
@@ -1771,6 +1772,7 @@ void AMudTerrain::UpdateTiles(FVector2D Focus)
 
 void AMudTerrain::BuildWater()
 {
+    InitializeBedLight();
     auto* SurfaceMaterial=GeneratedMaterial(TEXT("River"));
     for(bool bCreek:{false,true})
     {
@@ -1828,11 +1830,12 @@ void AMudTerrain::UpdateWaterPatch(int32 Id,bool bCreate)
             }
             const double Level=ChannelLevel(Point,XY,Patch.bCreek);
             const double Depth=Level-Height(XY);
-            const auto Kind=Surface(XY);
-            const double Silt=Kind==Material::Clay?.92:Kind==Material::Soil?.63:Kind==Material::Sand?.40:.11;
+            const double Silt=WaterSilt(Surface(XY));
             const double Edge=1.-FMath::SmoothStep(Point.Width*.3,Point.Width*.62,FMath::Abs(Offset));
             const int32 V=P.Emplace(XY.X*100,XY.Y*100,Level*100);
-            N.Add(FVector::UpVector);
+            // The tributary descends along X, the river along Y. The material
+            // combines the grade with its wave slopes in world space.
+            N.Add((Patch.bCreek?FVector(Grade,0.,1.):FVector(0.,Grade,1.)).GetSafeNormal());
             UV.Emplace(Offset,Patch.bCreek?XY.X:XY.Y);
             Bed.Emplace(Depth,Silt);
             if(Previous && (Previous->ProcVertexBuffer[V].Position.Z!=P[V].Z ||

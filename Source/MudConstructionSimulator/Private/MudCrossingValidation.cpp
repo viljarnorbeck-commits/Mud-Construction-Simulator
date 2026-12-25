@@ -139,14 +139,16 @@ bool AMudOperator::VerifyBuiltCrossing()
     const double Error=FMath::Abs(Balance()-Initial);
     UE_LOG(LogTemp,Display,TEXT("Crossing hauled %.3f m tipped %.4f m3 graded %.4f m3 bed %.3f -> %.3f mass error %.9f t"),
         Haul,Tipped,Graded,OldBed,Built,Error);
+    Truck->SetWorkLights(true);
     if(!WriteProgress()) return false;
     // Invalidate both vehicle and road so a no-op restore cannot pass.
     Truck->Cargo={};
     Truck->Position=At(-55);
+    Truck->SetWorkLights(false);
     Active=INDEX_NONE;
     if(!Terrain->RestoreTerrain(Original) || !RestoreProgress()) return false;
     const double RestoreError=FMath::Abs(Balance()-Initial);
-    const bool Restored=Active==3 && Truck->Position.Equals(Start,.001) &&
+    const bool Restored=Active==3 && Truck->WorkLightsOn() && Truck->Position.Equals(Start,.001) &&
         FMath::Abs(Terrain->MeshHeight(Ford)-Built)<.001 && RestoreError<.001;
     const double After=Traverse();
     const double FinalError=FMath::Abs(Balance()-Initial);

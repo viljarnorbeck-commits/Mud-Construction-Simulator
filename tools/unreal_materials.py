@@ -33,7 +33,7 @@ def import_texture(asset_tools, file, normal=False, linear=False):
     texture.set_editor_property("srgb", not (normal or linear))
     texture.set_editor_property("flip_green_channel", False)
     # World projection on procedural meshes does not expose a baked UV density
-    # to the streamer. Keep the seven BC5/BC7 pairs (~75 MiB with mips) resident.
+    # to the streamer. Keep prepared, tiled BC5/BC7 pairs resident.
     if file.parent.name in ("surfaces", "Prepared"):
         texture.set_editor_property("mip_gen_settings", unreal.TextureMipGenSettings.TMGS_SIMPLE_AVERAGE)
         texture.set_editor_property("filter", unreal.TextureFilter.TF_DEFAULT)
@@ -99,8 +99,10 @@ class Graph:
     def uv(self, x_scale, y_scale=None):
         return self.node("TextureCoordinate", u_tiling=x_scale, v_tiling=x_scale if y_scale is None else y_scale)
 
-    def sample(self, texture, uv, normal=False):
+    def sample(self, texture, uv, normal=False, linear=False):
         kind = unreal.MaterialSamplerType.SAMPLERTYPE_NORMAL if normal else unreal.MaterialSamplerType.SAMPLERTYPE_COLOR
+        if linear:
+            kind = unreal.MaterialSamplerType.SAMPLERTYPE_LINEAR_COLOR
         node = self.node("TextureSample", texture=texture, sampler_type=kind)
         self.connect(uv, node, "UVs")
         return node
@@ -151,11 +153,16 @@ def ground_surface(g, maps, scale, strength, weight, field):
     # and BC5 relief. Take gradients outside divergent material branches.
     common = """
 float3 p=World*.01;
-p.xy+=float2(Field.x+.24*Field.y, Field.y-.36*Field.x)*.18;
+p.xy+=float2(Field.x+.24*Field.y, Field.y-.36*Field.x)*.23;
 p*=Scale;
-float footprint=1.0+1.6*smoothstep(650.,5200.,Depth);
+// Rotate the second projection instead of repeating the same marks on two
+// parallel grids. Derivatives and tangent-space slopes use the same basis.
+float2x2 turn=float2x2(.6,-.8,.8,.6);
+float2 altP=mul(turn,p.xy)*.79+float2(.37,.71);
+float footprint=1.0+1.45*smoothstep(650.,5200.,Depth);
 float3 dx=ddx(p)*footprint, dy=ddy(p)*footprint;
-float phase=smoothstep(-.55,.65,Field.y+.44*Field.x);
+float2 altX=mul(turn,dx.xy)*.79,altY=mul(turn,dy.xy)*.79;
+float phase=.08+.84*smoothstep(-.67,.67,Field.y+.44*Field.x);
 float3 w=pow(abs(N),6); w/=max(w.x+w.y+w.z,.0001);
 """
     inputs={"World":g.node("WorldPosition"),"N":g.node("VertexNormalWS"),"Field":field,
@@ -163,7 +170,7 @@ float3 w=pow(abs(N),6); w/=max(w.x+w.y+w.z,.0001);
     encoded=custom_node(g,common+"""
 [branch] if(Weight<.0001) return 0;
 float4 c=Texture2DSampleGrad(Tex,View.MaterialTextureBilinearWrapedSampler,p.xy,dx.xy,dy.xy);
-float4 alt=Texture2DSampleGrad(Tex,View.MaterialTextureBilinearWrapedSampler,p.xy*.83+float2(.37,.71),dx.xy*.83,dy.xy*.83);
+float4 alt=Texture2DSampleGrad(Tex,View.MaterialTextureBilinearWrapedSampler,altP,altX,altY);
 c=lerp(c,alt,phase);
 [branch] if(w.z<.999) c=c*w.z+
  Texture2DSampleGrad(Tex,View.MaterialTextureBilinearWrapedSampler,p.yz,dx.yz,dy.yz)*w.x+
@@ -175,8 +182,8 @@ return c;
 float fade=(1.-smoothstep(420.,3700.,Depth))*Strength;
 [branch] if(Weight<.0001 || fade<.002) return float3(0,0,1);
 float2 a=Texture2DSampleGrad(Tex,View.MaterialTextureBilinearWrapedSampler,p.xy,dx.xy,dy.xy).rg;
-float2 b=Texture2DSampleGrad(Tex,View.MaterialTextureBilinearWrapedSampler,p.xy*.83+float2(.37,.71),dx.xy*.83,dy.xy*.83).rg;
-float3 slope=float3(lerp(a,b,phase)*2.-1.,0)*w.z;
+float2 b=Texture2DSampleGrad(Tex,View.MaterialTextureBilinearWrapedSampler,altP,altX,altY).rg;
+float3 slope=float3(lerp(a*2.-1.,mul(b*2.-1.,turn),phase),0)*w.z;
 [branch] if(w.z<.999) {
  slope.yz+=(Texture2DSampleGrad(Tex,View.MaterialTextureBilinearWrapedSampler,p.yz,dx.yz,dy.yz).rg*2.-1.)*w.x;
  slope.xz+=(Texture2DSampleGrad(Tex,View.MaterialTextureBilinearWrapedSampler,p.xz,dx.xz,dy.xz).rg*2.-1.)*w.y;
@@ -220,9 +227,11 @@ struct GroundNoise {
 GroundNoise noise;
 float2 p=World.xy*.01;
 float2 q=float2(.8*p.x-.6*p.y,.6*p.x+.8*p.y);
-return float3(noise.value(q*.051)+.42*noise.value(p*.144),
-              noise.value(p*.42)+.35*noise.value(q*1.17),
-              noise.value(q*3.4)+.47*noise.value(p*8.6)*(1.-smoothstep(800.,2800.,Depth)));
+float metres=noise.value(q*.051)+.38*noise.value(p*.144);
+return float3(.78*metres+.55*noise.value(p*.016),
+              noise.value(p*.42)+.37*noise.value(q*1.17),
+              noise.value(q*3.4)*(1.-smoothstep(1700.,5100.,Depth))+
+              .41*noise.value(p*8.6)*(1.-smoothstep(550.,2150.,Depth)));
 """,unreal.CustomMaterialOutputType.CMOT_FLOAT3,{"World":g.node("WorldPosition"),"Depth":g.node("PixelDepth")})
     scalar=unreal.CustomMaterialOutputType.CMOT_FLOAT1
     wet=custom_node(g,"return saturate(M+M*(1-M)*(.68*F.y+.38*F.z+.4*R));",
@@ -265,37 +274,58 @@ return float3(noise.value(q*.051)+.42*noise.value(p*.144),
             summed=value if summed is None else plus(summed,value)
         result.append(g.multiply(summed,inv))
     color,normal,roughness=result
+    # Pore space is open in aggregate and grass. Clay and compacted wheel
+    # tracks can support a much more continuous film at equal soil moisture.
     state={"F":field,"Wet":wet,"Rut":rut,"Pack":packing,"Work":work}
+    film=custom_node(g,"""
+float permeability=saturate(.67*Grass+.52*Gravel+.44*Sand+.23*Rock);
+float retention=saturate(.76+.18*Clay+.12*Rut+.15*Pack-.14*F.y-.16*F.z);
+return smoothstep(.19,1.,Wet)*retention*(1.-permeability);
+""",scalar,dict(state,Grass=cover,Gravel=gravel,Sand=raw[2],Clay=raw[3],Rock=raw[4]))
+    state["Film"]=film
     g.bind(custom_node(g,"""
-float tone=1.+.23*F.x+.145*F.y+.055*F.z;
+float3 tone=1.+float3(.24,.205,.16)*F.x+.135*F.y+.045*F.z;
 float3 churn=1.-Work.x*float3(.20,.24,.27)+Work.y*float3(.065,.04,.015);
 float firm=1.-.15*Rut-.10*Pack;
-return saturate(Base*tone*churn*firm*(1.-Wet*float3(.39,.36,.33)));
+return saturate(Base*tone*churn*firm*(1.-Wet*float3(.34,.32,.29)-Film*.08));
 """,unreal.CustomMaterialOutputType.CMOT_FLOAT3,dict(state,Base=color)),PROPERTY.MP_BASE_COLOR)
     g.bind(custom_node(g,"""
-float amplitude=(1.-.45*Pack)*(1.-.19*Rut)*(1.+.12*Work.y);
+float amplitude=(1.-.39*Pack)*(1.-.17*Rut)*(1.+.12*Work.y)*(1.-.30*Film);
 return normalize(float3(Relief.xy*amplitude,Relief.z));
 """,unreal.CustomMaterialOutputType.CMOT_FLOAT3,dict(state,Relief=normal)),PROPERTY.MP_NORMAL)
     g.bind(custom_node(g,"""
-float r=R-.085*Pack-.05*Rut+.035*Work.y+.035*F.y;
-float film=saturate(Wet*(.71+.10*Rut+.12*Pack-.22*F.z-.18*F.y));
-return clamp(lerp(r,.22+.20*R,film),.27,.97);
+float r=R-.058*Pack-.04*Rut+.028*Work.y+.042*F.y+.019*F.z-.095*Wet;
+return clamp(lerp(r,.17+.22*R,Film),.28,.97);
 """,scalar,dict(state,R=roughness)),PROPERTY.MP_ROUGHNESS)
-    g.bind(g.lerp(g.scalar(.32),g.scalar(.40),wet),PROPERTY.MP_SPECULAR)
+    # Only the small hollows of the granulation field. Large-scale contact
+    # and terrain shading are handled by the scene's dynamic lighting.
+    g.bind(custom_node(g,"""
+float cavity=smoothstep(.04,.90,-F.z)*(1.-.68*Pack)*(1.-.82*Film);
+return 1.-cavity*(.064+.052*Work.y+.043*Gravel);
+""",scalar,dict(state,Gravel=gravel)),PROPERTY.MP_AMBIENT_OCCLUSION)
+    g.bind(g.lerp(g.scalar(.33),g.scalar(.255),film),PROPERTY.MP_SPECULAR)
     g.finish()
 
 
-def make_cargo(asset_tools, name, maps, tint, scale, instanced=True):
+def make_cargo(asset_tools, name, maps, tint, scale, strength, film, instanced=True):
     g = Graph(asset_tools, name)
     if instanced:
         g.enable_instances()
-    color, relief, roughness = g.surface(maps, g.uv(scale))
+    # Bed and bucket coordinates are in metres, attached to the moving mesh.
+    # Individual small clods have one UV island per piece instead.
+    uv = g.uv(.61 if instanced else scale)
+    color, relief, roughness = g.surface(maps, uv)
     if not instanced:
         wet = (g.node("VertexColor")[0], "R")
-        color = g.multiply(color, g.lerp(g.color((1,1,1)), g.color((.55,.59,.65)), wet))
-        roughness = g.lerp(roughness, g.scalar(.34), wet)
+        patch = custom_node(g,"""
+return .41+.28*sin(UV.x*4.83+UV.y*2.9)+.19*sin(UV.y*6.16-UV.x*3.1);
+""",unreal.CustomMaterialOutputType.CMOT_FLOAT1,{"UV":uv})
+        color,relief,roughness = blend(g,(color,relief,roughness),g.surface(maps,g.uv(scale*.71)),patch)
+        color = g.multiply(color, g.lerp(g.color((1,1,1)), g.color((.59,.62,.65)), wet))
+        roughness = g.lerp(roughness, g.multiply(roughness,g.scalar(film)), wet)
+        g.bind(g.lerp(g.scalar(.33),g.scalar(.265),wet),PROPERTY.MP_SPECULAR)
     g.bind(g.multiply(color, g.color(tint)), PROPERTY.MP_BASE_COLOR)
-    g.bind(attenuate_normal(g, relief, 0.30), PROPERTY.MP_NORMAL)
+    g.bind(attenuate_normal(g, relief, strength), PROPERTY.MP_NORMAL)
     g.bind(roughness, PROPERTY.MP_ROUGHNESS)
     g.finish()
 
@@ -315,15 +345,15 @@ return Fade * saturate(1-r) * saturate(1.3-r);
     g.bind(opacity, PROPERTY.MP_OPACITY)
     g.finish()
 
-    for material, deposit, maps, tint, scale in (
-        ("Loose", "PayloadSoil", surfaces["Soil"], (0.92, 0.85, 0.76), 1.1),
-        ("LooseGravel", "PayloadGravel", surfaces["Gravel"], (1.06, 1.04, 1.00), 1.4),
-        ("LooseRock", "PayloadRock", surfaces["Rock"], (0.88, 0.93, 1.00), 0.8),
-        ("LooseSand", "PayloadSand", surfaces["Sand"], (1.04, 1.01, 0.94), 0.8),
-        ("LooseClay", "PayloadClay", surfaces["Clay"], (0.96, 0.89, 0.83), 0.9),
+    for material, deposit, maps, tint, scale, strength, film in (
+        ("Loose", "PayloadSoil", surfaces["Soil"], (.61,.62,.62), .54,.67,.52),
+        ("LooseGravel", "PayloadGravel", surfaces["Gravel"], (1.06,1.04,1.00), .76,.43,.72),
+        ("LooseRock", "PayloadRock", surfaces["Rock"], (.97,.99,1.00), .32,.56,.63),
+        ("LooseSand", "PayloadSand", surfaces["Sand"], (1.04,1.01,.94), .55,.34,.69),
+        ("LooseClay", "PayloadClay", surfaces["Clay"], (.96,.89,.83), .45,.53,.42),
     ):
-        make_cargo(asset_tools, material, maps, tint, scale)
-        make_cargo(asset_tools, deposit, maps, tint, scale, instanced=False)
+        make_cargo(asset_tools, material, maps, tint, scale, strength, film)
+        make_cargo(asset_tools, deposit, maps, tint, scale, strength, film, instanced=False)
 
 
 def water_texture():
@@ -366,13 +396,91 @@ def rgb_png(size, rows):
             + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
+def focus_texture():
+    """Seamless light concentration ridges. G and B bend the second moving layer."""
+    rng = random.Random(1857)
+    size, cells = 256, 8
+    points = [(.15+.7*rng.random(), .15+.7*rng.random()) for _ in range(cells*cells)]
+    rows = bytearray()
+    for y in range(size):
+        rows.append(0)
+        for x in range(size):
+            u, v = x / size, y / size
+            a, b = math.tau*u, math.tau*v
+            dx = .72*math.sin(2*a+3*b) + .28*math.sin(5*a-4*b)
+            dy = .72*math.sin(3*a-b) + .28*math.sin(4*a+7*b)
+            px, py = cells*u+.35*dx, cells*v+.35*dy
+            ix, iy = math.floor(px), math.floor(py)
+            nearest, second = 20., 20.
+            for j in range(iy-1, iy+2):
+                for i in range(ix-1, ix+2):
+                    sx, sy = points[(j % cells)*cells + i % cells]
+                    d = (i+sx-px)**2 + (j+sy-py)**2
+                    if d < nearest:
+                        nearest, second = d, nearest
+                    elif d < second:
+                        second = d
+            ridge = math.exp(-86*(math.sqrt(second)-math.sqrt(nearest))**2)
+            rows.extend((round(255*ridge), round(127.5*(1+dx)), round(127.5*(1+dy))))
+    return rgb_png(size, rows)
+
+
+def make_bed_light(asset_tools, pattern):
+    # A deferred light function modulates only the direct sun. Shadow maps,
+    # occluding geometry and the actual light intensity apply to this pass.
+    g = Graph(asset_tools, "BedSun")
+    g.material.set_editor_property("material_domain", unreal.MaterialDomain.MD_LIGHT_FUNCTION)
+    linear = unreal.MaterialSamplerType.SAMPLERTYPE_LINEAR_COLOR
+    g.bind(custom_node(g, """
+float3 p=World*.01;
+float2 uv=(p.xy-Grid.xy)*Grid.z;
+float margin=.5-max(abs(uv.x-.5),abs(uv.y-.5));
+float distanceM=length(p-Eye*.01);
+[branch] if(margin<=0. || Strength<=0. || distanceM>=30.) return 1.;
+float2 levelSilt=Texture2DSampleLevel(Channel,ChannelSampler,uv,0).rg;
+float depth=levelSilt.x-p.z;
+float visible=smoothstep(.03,.16,depth)*(1.-smoothstep(.42,1.35,depth));
+visible*=1.-smoothstep(.15,.80,levelSilt.y);
+visible*=smoothstep(.015,.09,margin)*(1.-smoothstep(14.,30.,distanceM));
+[branch] if(visible<.002) return 1.;
+// Receiver-anchored projected ripples, moving at a few cm/s. A normalized
+// light function can dim the gaps between bright ridges but never add light.
+float2 pos=p.xy+depth*float2(.51,.52);
+float2 a=pos*.31-Seconds*float2(.018,.034);
+float lod=clamp(log2(max(distanceM*.19,1.)),0.,3.);
+float3 wave=Texture2DSampleLevel(Pattern,PatternSampler,a,lod).rgb;
+float2 b=float2(.8*pos.x-.6*pos.y,.6*pos.x+.8*pos.y)*.45;
+b+=Seconds*float2(.027,-.023)+.064*(wave.gb-.5);
+float other=Texture2DSampleLevel(Pattern,PatternSampler,b,lod+.5).r;
+float ridge=saturate(.90*wave.r+.74*other);
+return 1.-Strength*visible*(1.-ridge);
+""", unreal.CustomMaterialOutputType.CMOT_FLOAT1, {
+        "Grid":g.node("VectorParameter",parameter_name="Grid",default_value=unreal.LinearColor(0,0,0,0)),
+        "World":g.node("WorldPosition"),"Eye":g.node("CameraPositionWS"),"Seconds":g.node("Time"),
+        "Strength":g.node("ScalarParameter",parameter_name="Strength",default_value=.24),
+        "Channel":g.node("TextureObjectParameter",parameter_name="Channel",texture=pattern,sampler_type=linear),
+        "Pattern":g.node("TextureObject",texture=pattern,sampler_type=linear),
+    }),PROPERTY.MP_EMISSIVE_COLOR)
+    g.finish()
+
+
 def make_water(asset_tools):
     with tempfile.TemporaryDirectory(prefix="MudWaves-") as folder:
         file = Path(folder) / "RiverWaves.png"
         file.write_bytes(water_texture())
         waves = import_texture(asset_tools, file, normal=True)
+        file = Path(folder) / "RiverFocus.png"
+        file.write_bytes(focus_texture())
+        focus = import_texture(asset_tools, file, linear=True)
+    for texture in (focus, waves):
+        texture.set_editor_property("never_stream", True)
+        texture.set_editor_property("mip_gen_settings", unreal.TextureMipGenSettings.TMGS_SIMPLE_AVERAGE)
+        if not ASSETS.save_loaded_asset(texture, only_if_is_dirty=False):
+            raise RuntimeError(f"Could not persist water texture {texture.get_name()}")
+    make_bed_light(asset_tools, focus)
     g = Graph(asset_tools, "River")
     g.material.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_SINGLE_LAYER_WATER)
+    g.material.set_editor_property("tangent_space_normal", False)
     water = g.node("SingleLayerWaterMaterialOutput")
     # UV1 holds signed local depth (metres) and the bed's suspended silt tint.
     # UV2 is the cross-section flow factor and the tributary flag.
@@ -381,13 +489,14 @@ def make_water(asset_tools):
     scalar=unreal.CustomMaterialOutputType.CMOT_FLOAT1
     vec=unreal.CustomMaterialOutputType.CMOT_FLOAT3
     g.connect(custom_node(g,"""
-float s=Bed.y*(1.-smoothstep(.15,2.4,Bed.x)*.55);
-return lerp(float3(.00077,.00124,.00105),float3(.00225,.00205,.00124),s);
+float s=Bed.y*(1.-smoothstep(.15,2.4,Bed.x)*.48);
+return lerp(float3(.00056,.00098,.00090),float3(.00235,.00202,.00115),s);
 """,vec,data),water,"ScatteringCoefficients")
-    g.connect(custom_node(g,"return lerp(float3(.0061,.0033,.0036),float3(.0051,.0055,.0078),Bed.y);",
+    g.connect(custom_node(g,"return lerp(float3(.0048,.0026,.0029),float3(.0051,.0055,.0078),Bed.y);",
                           vec,data),water,"AbsorptionCoefficients")
     g.connect(g.scalar(.16),water,"PhaseG")
     g.connect(g.color((.94,.97,.94)),water,"ColorScaleBehindWater")
+    seconds=g.multiply(g.node("Time"),g.node("ScalarParameter",parameter_name="WaveRate",default_value=1.))
     normal=custom_node(g,"""
 float2 p=UV;
 // Advect in channel coordinates, with a second wind-driven train of capillary waves.
@@ -402,14 +511,17 @@ float2 x=Texture2DSample(Tex,TexSampler,a).rg*2.-1.;
 float2 y=Texture2DSample(Tex,TexSampler,b).rg*2.-1.;
 float2 z=Texture2DSample(Tex,TexSampler,c).rg*2.-1.;
 float2 slope=.47*x+.31*float2(.8*y.x-.6*y.y,.6*y.x+.8*y.y)+.16*z;
-float amp=(.24+.61*Flow.x)*smoothstep(.0,.24,Bed.x)*(1.-.75*smoothstep(1600.,9800.,Depth));
-return normalize(float3(lerp(slope,float2(slope.y,-slope.x),Flow.y)*amp,1));
-""",vec,dict(data,UV=g.uv(1),Seconds=g.node("Time"),Depth=g.node("PixelDepth"),
+float amp=(.28+.57*Flow.x)*smoothstep(.0,.24,Bed.x)*(1.-.82*smoothstep(1200.,7600.,Depth));
+return normalize(Up+float3(lerp(slope,float2(slope.y,-slope.x),Flow.y)*amp,0));
+""",vec,dict(data,UV=g.uv(1),Seconds=seconds,Depth=g.node("PixelDepth"),Up=g.node("VertexNormalWS"),
             Tex=g.node("TextureObject",texture=waves,sampler_type=unreal.MaterialSamplerType.SAMPLERTYPE_NORMAL)))
     g.bind(normal,PROPERTY.MP_NORMAL)
     g.bind(custom_node(g,"return lerp(float3(.017,.051,.041),float3(.086,.073,.038),Bed.y);",vec,data),PROPERTY.MP_BASE_COLOR)
-    g.bind(custom_node(g,"return .175+.105*Flow.x+.048*Bed.y;",scalar,data),PROPERTY.MP_ROUGHNESS)
-    g.bind(custom_node(g,"return lerp(.018,.19+.045*Bed.y,smoothstep(.01,1.15,Bed.x));",scalar,data),PROPERTY.MP_OPACITY)
+    # Dielectric water F0 ≈ .0204. SingleLayerWater provides the grazing Fresnel.
+    g.bind(g.scalar(.255),PROPERTY.MP_SPECULAR)
+    g.bind(custom_node(g,"return .095+.105*Flow.x+.034*Bed.y+.066*smoothstep(1400.,6800.,Depth);",
+                       scalar,dict(data,Depth=g.node("PixelDepth"))),PROPERTY.MP_ROUGHNESS)
+    g.bind(custom_node(g,"return lerp(.012,.14+.076*Bed.y,smoothstep(.01,1.15,Bed.x));",scalar,data),PROPERTY.MP_OPACITY)
     g.finish()
 
 
@@ -453,11 +565,11 @@ def branch_texture():
     return rgb_png(size,rows)
 
 
-def make_palette(asset_tools, mud_maps, stone_maps):
+def make_palette(asset_tools, bark_maps, stone_maps):
     with tempfile.TemporaryDirectory(prefix="MudBranch-") as folder:
         file = Path(folder) / "ConiferSpray.png"
         file.write_bytes(branch_texture())
-        spray = import_texture(asset_tools,file)
+        spray = import_texture(asset_tools,file,linear=True)
     palette = {
         "Fieldstone": ((.23,.25,.24),.83,0),
         "Pine": ((0.032, 0.095, 0.042), 0.91, 0),
@@ -480,49 +592,71 @@ def make_palette(asset_tools, mud_maps, stone_maps):
         vec=unreal.CustomMaterialOutputType.CMOT_FLOAT3
         if name=="Fieldstone":
             g.material.set_editor_property("dithered_lod_transition", True)
-            base=custom_node(g,"""
+            g.material.set_editor_property("tangent_space_normal", False)
+            # Boulder caps have degenerate UVs. Sample all three planes and
+            # project their gradients onto the actual world-space rock face.
+            basis="""
 float3 p=World*.0038;
 float3 w=pow(abs(N),4);w/=max(.001,w.x+w.y+w.z);
-float3 v=Texture2DSample(Tex,TexSampler,p.xy).rgb*w.z+
- Texture2DSample(Tex,TexSampler,p.xz).rgb*w.y+Texture2DSample(Tex,TexSampler,p.yz).rgb*w.x;
+"""
+            frame={"World":g.node("WorldPosition"),"N":g.node("VertexNormalWS")}
+            packed=custom_node(g,basis+"""
+return Texture2DSample(Tex,TexSampler,p.xy)*w.z+
+ Texture2DSample(Tex,TexSampler,p.xz)*w.y+Texture2DSample(Tex,TexSampler,p.yz)*w.x;
+""",unreal.CustomMaterialOutputType.CMOT_FLOAT4,dict(frame,Tex=g.node("TextureObject",texture=stone_maps[0])))
+            normal=custom_node(g,basis+"""
+float3 slope=float3((Texture2DSample(Tex,TexSampler,p.xy).rg*2.-1.)*w.z,0);
+slope.xz+=(Texture2DSample(Tex,TexSampler,p.xz).rg*2.-1.)*w.y;
+slope.yz+=(Texture2DSample(Tex,TexSampler,p.yz).rg*2.-1.)*w.x;
+return normalize(N+(slope-N*dot(slope,N))*.73*(1.-smoothstep(600.,4500.,Depth)));
+""",vec,dict(frame,Depth=g.node("PixelDepth"),Tex=g.node("TextureObject",texture=stone_maps[1],
+            sampler_type=unreal.MaterialSamplerType.SAMPLERTYPE_NORMAL)))
+            g.bind(normal,PROPERTY.MP_NORMAL)
+            base=custom_node(g,basis+"""
+float3 v=Albedo.rgb;
 float vein=sin(p.z*18.+p.y*6.+sin(p.x*4.)+v.r*7.);
 float3 lichen=lerp(float3(1.,.98,.97),float3(.68,.81,.39),smoothstep(.57,.74,N.z)*smoothstep(.2,.37,v.r));
 return v*lichen*(.62+.42*Seed+.075*vein);
-""",vec,{"World":g.node("WorldPosition"),"N":g.node("VertexNormalWS"),
-         "Tex":g.node("TextureObject",texture=stone_maps[0]),"Seed":g.node("PerInstanceRandom")})
+""",vec,dict(frame,Albedo=packed,Seed=g.node("PerInstanceRandom")))
+            rough=custom_node(g,"return clamp(Albedo.a+.04*N.z,.46,.96);",
+                              unreal.CustomMaterialOutputType.CMOT_FLOAT1,dict(frame,Albedo=packed))
         if name=="Bark":
             g.material.set_editor_property("dithered_lod_transition", True)
-            base=custom_node(g,"""
-float2 p=UV*float2(1.7,5.);
-float grain=Texture2DSample(Tex,TexSampler,p).r;
-float furrow=sin(UV.x*119.38+sin(UV.y*26.+grain*9.)+grain*21.);
-float ridges=.72+.27*furrow+.19*sin(62.83*UV.x+UV.y*5.);
-return float3(.106,.066,.039)*ridges*(.54+grain*3.);
-""",vec,{"UV":g.uv(1),"Tex":g.node("TextureObject",texture=mud_maps[0])})
-            g.bind(attenuate_normal(g,g.sample(mud_maps[1],g.uv(2.4,4.2),True),.44),PROPERTY.MP_NORMAL)
+            base,relief,rough=g.surface(bark_maps,g.uv(1.,5.))
+            g.bind(attenuate_normal(g,relief,.72),PROPERTY.MP_NORMAL)
+            # Roughest texels are the grooves in the generated height field.
+            g.bind(custom_node(g,"return 1.-.14*smoothstep(.835,.93,R);",
+                               unreal.CustomMaterialOutputType.CMOT_FLOAT1,{"R":rough}),PROPERTY.MP_AMBIENT_OCCLUSION)
         if name in ("Pine","Meadow"):
             g.material.set_editor_property("two_sided", True)
+            g.material.set_editor_property("shading_model",unreal.MaterialShadingModel.MSM_TWO_SIDED_FOLIAGE)
             g.material.set_editor_property("blend_mode", unreal.BlendMode.BLEND_MASKED)
             g.material.set_editor_property("dithered_lod_transition", True)
             foliage={"UV":g.uv(1),"Seed":g.node("PerInstanceRandom"),"Depth":g.node("PixelDepth")}
             if name=="Pine":
-                foliage["Branch"]=g.sample(spray,foliage["UV"])
+                foliage["Branch"]=g.sample(spray,foliage["UV"],linear=True)
                 base=custom_node(g,"""
 float d=abs(UV.x-.5)*2.;
 float t=1.-UV.y;
-float3 hue=lerp(float3(.031,.074,.048),float3(.083,.121,.040),Seed);
+float3 hue=lerp(float3(.029,.069,.038),float3(.075,.118,.032),Seed);
 float needles=Branch.g/max(.17,Branch.r);
-float3 leaf=hue*(.56+.48*t+.25*d)*(.45+1.24*needles);
-return lerp(leaf,float3(.070,.046,.026),Branch.b);
+float3 leaf=hue*(.50+.53*t+.20*d)*(.30+1.05*needles);
+return lerp(leaf,float3(.070,.046,.026),saturate(Branch.b/max(.14,Branch.r)));
 """,vec,foliage)
+                transmission=custom_node(g,"""
+float wood=saturate(Branch.b/max(.14,Branch.r));
+return Base*float3(.68,.93,.46)*(1.-wood);
+""",vec,dict(foliage,Base=base))
+                rough=custom_node(g,"return lerp(.69,.86,saturate(Branch.b+.35*UV.y));",
+                                  unreal.CustomMaterialOutputType.CMOT_FLOAT1,foliage)
                 edge=custom_node(g,"""
 float d=abs(UV.x-.5)*2.;
 float lodFade=smoothstep(1200.,5000.,Depth);
 // Keep mips from joining opposite edges across the UV seam at branch tips.
 float serration=.83+.11*sin(72.*UV.y-8.*d)+.06*sin(129.*UV.y+3.*d);
 float fringe=1.-smoothstep(serration-.055,serration+.035,d);
-float coverage=saturate((Branch.r-.075)*(1.37+.65*lodFade))*fringe;
-return lerp(coverage,saturate(1.64-d),lodFade*.50);
+float coverage=saturate((Branch.r-.11)*(1.28+.54*lodFade))*fringe;
+return lerp(coverage,saturate(1.40-d),lodFade*.34);
 """,unreal.CustomMaterialOutputType.CMOT_FLOAT1,foliage)
             else:
                 base=custom_node(g,"""
@@ -530,8 +664,11 @@ float3 blade=lerp(float3(.097,.154,.034),float3(.31,.296,.091),Seed);
 return blade*(.45+.84*(1.-UV.y))*(1.-.17*abs(UV.x*2.-1.));
 """,vec,foliage)
                 edge=g.scalar(1.)
-            # Small transmitted component keeps thin backlit sprays legible in shade.
-            g.bind(g.multiply(base,g.scalar(.21 if name=="Pine" else .28)),PROPERTY.MP_EMISSIVE_COLOR)
+                transmission=g.multiply(base,g.color((.85,1.08,.54)))
+                rough=custom_node(g,"return .66+.18*UV.y+.05*Seed;",
+                                  unreal.CustomMaterialOutputType.CMOT_FLOAT1,foliage)
+            # Let backlighting follow the actual light and shadow maps.
+            g.bind(transmission,PROPERTY.MP_SUBSURFACE_COLOR)
             fade = g.node("MaterialFunctionCall")
             fade_function = ASSETS.load_asset("/Engine/Functions/Engine_MaterialFunctions02/Utility/DitherTemporalAA")
             fade[0].set_material_function(fade_function)
@@ -540,9 +677,9 @@ return blade*(.45+.84*(1.-UV.y))*(1.-.17*abs(UV.x*2.-1.));
             g.connect(g.multiply(g.node("PerInstanceFadeAmount"),edge), fade, alpha)
             g.bind(fade, PROPERTY.MP_OPACITY_MASK)
         if name == "Glass":
-            edge = g.node("Fresnel")
-            base = g.lerp(base, g.color((0.095, 0.16, 0.19)), edge)
-            g.bind(g.scalar(0.62), PROPERTY.MP_SPECULAR)
+            # Dark optical covers and depot glazing share the dielectric BRDF.
+            # Do not brighten their pigment with another view-angle response.
+            g.bind(g.scalar(.51), PROPERTY.MP_SPECULAR)
         g.bind(base, PROPERTY.MP_BASE_COLOR)
         g.bind(rough, PROPERTY.MP_ROUGHNESS)
         g.bind(metal, PROPERTY.MP_METALLIC)
@@ -559,23 +696,44 @@ def make_cab_glazing(asset_tools):
     g.material.set_editor_property("translucency_lighting_mode", unreal.TranslucencyLightingMode.TLM_SURFACE_PER_PIXEL_LIGHTING)
     g.material.set_editor_property("screen_space_reflections", True)
     edge = g.node("Fresnel")
-    # Dielectric glazing. Keep the driver's view clear even when looking sideways.
+    # Surface lighting supplies dielectric Fresnel. Only the optical path
+    # through the glass varies here. Avoid a second rim or constant glow.
     sign = g.node("TwoSidedSign")
-    opacity = custom_node(g, "return lerp(.053,.184,saturate(Face)) + Fresnel*lerp(.095,.38,saturate(Face));",
+    opacity = custom_node(g, "return lerp(.052,.15,saturate(Face)) + Fresnel*lerp(.082,.235,saturate(Face));",
                           unreal.CustomMaterialOutputType.CMOT_FLOAT1,{"Face":sign,"Fresnel":edge})
-    tint = g.lerp(g.color((.056,.099,.108)), g.color((.255,.359,.39)), edge)
+    tint = g.color((.068,.105,.112))
     g.bind(tint, PROPERTY.MP_BASE_COLOR)
     g.bind(opacity, PROPERTY.MP_OPACITY)
-    g.bind(g.scalar(.154), PROPERTY.MP_ROUGHNESS)
+    g.bind(g.scalar(.132), PROPERTY.MP_ROUGHNESS)
     g.bind(g.scalar(.51), PROPERTY.MP_SPECULAR)
-    g.bind(g.multiply(tint,g.scalar(.018)), PROPERTY.MP_EMISSIVE_COLOR)
     g.finish()
 
 
 def make_cab_interiors(asset_tools):
+    # Keep the actual TextRender readout legible in shadow. The engine
+    # binds each distance-field font page to the font parameter at runtime.
+    g = Graph(asset_tools, "CabDigits")
+    g.material.set_editor_property("blend_mode", unreal.BlendMode.BLEND_MASKED)
+    g.material.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_UNLIT)
+    g.material.set_editor_property("opacity_mask_clip_value", .3333)
+    glyph = g.node("FontSampleParameter", parameter_name="Font",
+                   font=ASSETS.load_asset("/Engine/EngineFonts/RobotoDistanceField"))
+    # Match the signed-distance ramp of UE's DefaultTextMaterialOpaque.
+    # Clipping the raw field below its midpoint fills in 0, 6 and 8.
+    coverage = g.node("LinearInterpolate", const_a=-90., const_b=90.)
+    g.connect((glyph[0], "A"), coverage, "Alpha")
+    g.bind(coverage, PROPERTY.MP_OPACITY_MASK)
+    g.bind(g.multiply(g.node("VertexColor"), g.scalar(.56)), PROPERTY.MP_EMISSIVE_COLOR)
+    g.finish()
+
     g = Graph(asset_tools, "CabLCD")
     base = g.color((.018,.035,.053))
-    g.bind(g.multiply(base,g.scalar(.42)),PROPERTY.MP_EMISSIVE_COLOR)
+    # Backlight remains on for the digital instruments. The work-light
+    # switch dims the panel and lights the separate green telltale.
+    switched = g.node("ScalarParameter", parameter_name="WorkLights",
+                      use_custom_primitive_data=True, primitive_data_index=5, default_value=0.)
+    backlight = g.lerp(g.scalar(1.16),g.scalar(.67),switched)
+    g.bind(g.multiply(base,backlight),PROPERTY.MP_EMISSIVE_COLOR)
     g.bind(base,PROPERTY.MP_BASE_COLOR)
     g.bind(g.scalar(.31),PROPERTY.MP_ROUGHNESS)
     g.finish()
@@ -596,7 +754,9 @@ def build_materials(asset_tools):
     make_ground(asset_tools, surfaces)
     make_cargo_materials(asset_tools, surfaces)
     make_water(asset_tools)
-    make_palette(asset_tools, surfaces["Mud"], surfaces["Rock"])
+    bark=(import_texture(asset_tools,folder/"Prepared"/"Bark_Color.png"),
+          import_texture(asset_tools,folder/"Prepared"/"Bark_Normal.png",normal=True))
+    make_palette(asset_tools, bark, surfaces["Rock"])
     from unreal_machine_materials import make_finishes
     make_finishes(asset_tools, folder / "Prepared", surfaces["Mud"])
     make_cab_glazing(asset_tools)

@@ -159,6 +159,7 @@ private:
     void EnterExit();
     void SwapVehicle();
     void SwitchCamera();
+    void ToggleWorkLights();
     void SwitchMap();
     void SwitchHelp();
     void PadHydraulicsOn() { bPadHydraulics = true; }

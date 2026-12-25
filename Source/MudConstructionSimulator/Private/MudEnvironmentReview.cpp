@@ -2,8 +2,10 @@
 #include "MudMachine.h"
 #include "MudTerrain.h"
 #include "Camera/CameraComponent.h"
+#include "Components/DirectionalLightComponent.h"
 #include "Components/HierarchicalInstancedStaticMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
+#include "Materials/MaterialInstanceDynamic.h"
 #include "ProceduralMeshComponent.h"
 #include "UnrealClient.h"
 
@@ -13,7 +15,7 @@ void AMudMaterialReview::ReviewEnvironment()
     static const TCHAR* Names[]={TEXT("yard"),TEXT("depot"),TEXT("forest"),TEXT("cab"),
         TEXT("branches"),TEXT("rock"),TEXT("grass"),TEXT("cut"),TEXT("fallen"),
         TEXT("creek"),TEXT("approach"),TEXT("shore"),TEXT("dug"),TEXT("filled"),TEXT("river"),TEXT("source"),
-        TEXT("cover"),TEXT("grove")};
+        TEXT("cover"),TEXT("grove"),TEXT("caustics-off"),TEXT("caustics"),TEXT("caustics-motion")};
     constexpr int32 Frames=12;
     constexpr double Dt=1./60;
     const int32 Stage=(Frame-1)/Frames,Local=(Frame-1)%Frames;
@@ -95,6 +97,30 @@ void AMudMaterialReview::ReviewEnvironment()
             }
         }
         if(Stage==17)Center={201,1677};
+        if(Stage==18)
+        {
+            // Same receiver and frozen wave normals for all three shots. Leave a
+            // muddy strip and a dry lip beside the clear test bed, in partial shade.
+            const auto Ford=Terrain->Fords.Last();
+            Center=FVector2D(FMath::RoundToInt(Ford.X),FMath::RoundToInt(Ford.Y));
+            for(int32 Y=-5;Y<=6;++Y)
+                for(int32 X=-6;X<=6;++X)
+                {
+                    const FVector2D P=Center+FVector2D(X,Y);
+                    const double Depth=X<=-3?-.15:.28+.052*FMath::Sin(2.*X+Y);
+                    const double Amount=Terrain->WaterLevel(P)-Depth-Terrain->Heights[Terrain->Index(int32(P.X),int32(P.Y))];
+                    if(Amount<=0)continue;
+                    Earthwork::Load Mass;
+                    Mass.Add(X>=2?Earthwork::Material::Clay:Earthwork::Material::Gravel,Amount);
+                    Terrain->Deposit(P,.2,Mass);
+                }
+            Truck->Halt();Truck->Position=Center+FVector2D(0,3.8);
+            Truck->Heading=0;Truck->UpdatePose(*Terrain);
+            auto* Still=UMaterialInstanceDynamic::Create(Terrain->WaterMeshes[0]->GetMaterial(0),this);
+            Still->SetScalarParameterValue(TEXT("WaveRate"),0);
+            for(const auto& Mesh:Terrain->WaterMeshes)Mesh->SetMaterial(0,Still);
+            View({-1.,-2.6,4.1},{0,0,.15});
+        }
         // Keep the same world-space camera for both grass shots.
         if(Stage==7)Terrain->Excavate(Center,2.5,15,Terrain->Height(Center)-.55);
         if(Stage==8&&Terrain->Trees.IsValidIndex(ReviewTree))
@@ -154,6 +180,24 @@ void AMudMaterialReview::ReviewEnvironment()
         }
         for(int32 I=0;I<48;++I)Terrain->UpdateTiles(Center);
         Camera->NotifyCameraCut();
+        if(Stage>=18)
+        {
+            const bool Attached=Terrain->BedSun && Terrain->CausticSun &&
+                Terrain->CausticSun->LightFunctionMaterial==Terrain->BedSun && Terrain->ChannelAtlas;
+            Check(Attached,TEXT("caustic light function attached to sun"));
+            if(Attached)
+            {
+                Terrain->BedSun->SetScalarParameterValue(TEXT("Strength"),Stage==18?0.f:.24f);
+                const int32 At=(int32(Center.Y)-Terrain->AtlasOrigin.Y)*Terrain->AtlasSize+
+                    int32(Center.X)-Terrain->AtlasOrigin.X;
+                const auto& Grid=Terrain->AtlasSamples;
+                const double Depth=Terrain->WaterDepth(Center);
+                Check(Grid.IsValidIndex(At+3) && Grid[At].Y<.2 && Grid[At+3].Y>.85 &&
+                    Depth>.1 && Depth<.6 && FMath::Abs(Grid[At].X-Terrain->WaterLevel(Center))<.001 &&
+                    Terrain->WaterDepth(Center-FVector2D(4,0))<.001,TEXT("clear, turbid and dry receivers"));
+                UE_LOG(LogTemp,Display,TEXT("Environment review %s bed depth %.3fm"),Names[Stage],Depth);
+            }
+        }
         if((Stage==7||Stage==16)&&Terrain->Plants.IsValidIndex(ReviewPlant))
         {
             FTransform Pose;

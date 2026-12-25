@@ -27,22 +27,28 @@ inline void Apply(FPostProcessSettings& P)
     P.bOverride_SceneFringeIntensity=true;
     P.SceneFringeIntensity=0;
     P.bOverride_ScreenSpaceReflectionIntensity=true;
-    P.ScreenSpaceReflectionIntensity=74.f;
+    P.ScreenSpaceReflectionIntensity=86.f;
     P.bOverride_ScreenSpaceReflectionQuality=true;
-    P.ScreenSpaceReflectionQuality=75.f;
+    P.ScreenSpaceReflectionQuality=90.f;
     P.bOverride_ScreenSpaceReflectionMaxRoughness=true;
-    P.ScreenSpaceReflectionMaxRoughness=.52f;
+    P.ScreenSpaceReflectionMaxRoughness=.48f;
     P.bOverride_AmbientOcclusionQuality=true;
     P.AmbientOcclusionQuality=80.f;
     P.bOverride_AmbientOcclusionIntensity=true;
-    P.AmbientOcclusionIntensity=.86f;
+    // Short, restrained cavity shading on the SSAO fallback path. The
+    // SSGI path already accounts for screen-space occlusion.
+    P.AmbientOcclusionIntensity=.68f;
     P.bOverride_AmbientOcclusionRadius=true;
-    P.AmbientOcclusionRadius=72.f;
+    P.AmbientOcclusionRadius=46.f;
+    P.bOverride_AmbientOcclusionBias=true;
+    P.AmbientOcclusionBias=2.1f;
     P.bOverride_AmbientOcclusionRadiusInWS=true;
     P.AmbientOcclusionRadiusInWS=true;
     P.bOverride_VignetteIntensity=true;
     P.VignetteIntensity=.085f;
     P.bOverride_BloomIntensity=true;
-    P.BloomIntensity=.115f;
+    P.BloomIntensity=.235f;
+    P.bOverride_BloomThreshold=true;
+    P.BloomThreshold=1.35f;
 }
 }

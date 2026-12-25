@@ -3,7 +3,9 @@
 #include "MudLiner.h"
 
 #include "Components/InstancedStaticMeshComponent.h"
+#include "Components/SpotLightComponent.h"
 #include "Components/TextRenderComponent.h"
+#include "Engine/Scene.h"
 #include "Materials/MaterialInterface.h"
 #include "Math/RotationMatrix.h"
 #include "ProceduralMeshComponent.h"
@@ -401,7 +403,7 @@ void AMudMachine::BuildCabControls(USceneComponent* Cab, FVector Size)
         {0.014, ScreenWidth / 100, ScreenHeight / 100});
     Part(TEXT("Cube"), TEXT("CabFloor"), Monitor, {-4.95, 0, -ScreenHeight * 0.31},
         {0.004, ScreenWidth * 0.0094, 0.006});
-    Part(TEXT("Cube"), TEXT("Headlight"), Monitor, {-4.95, -ScreenWidth * 0.41, ScreenHeight * 0.37},
+    Part(TEXT("Cube"), TEXT("CabTellTale"), Monitor, {-4.95, -ScreenWidth * 0.41, ScreenHeight * 0.37},
         {0.005, 0.009, 0.006});
     CabDisplay = NewObject<UTextRenderComponent>(this);
     CabDisplay->SetupAttachment(Monitor);
@@ -410,7 +412,9 @@ void AMudMachine::BuildCabControls(USceneComponent* Cab, FVector Size)
     CabDisplay->SetHorizontalAlignment(EHTA_Center);
     CabDisplay->SetVerticalAlignment(EVRTA_TextCenter);
     CabDisplay->SetWorldSize(bExcavator ? 2.45f : 3.2f);
-    CabDisplay->SetTextRenderColor(FColor(194, 229, 245));
+    if (auto* Digits = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/Generated/CabDigits.CabDigits")))
+        CabDisplay->SetTextMaterial(Digits);
+    CabDisplay->SetTextRenderColor(FColor(181, 224, 245));
     CabDisplay->SetCastShadow(false);
     CabDisplay->RegisterComponent();
 
@@ -525,6 +529,44 @@ void AMudMachine::BuildCabControls(USceneComponent* Cab, FVector Size)
     UpdateCabInstruments();
 }
 
+void AMudMachine::AddWorkBeam(USceneComponent* Parent, FVector LensCm, FRotator Aim)
+{
+    const bool bRoad = Kind == EMudMachine::Truck || Kind == EMudMachine::Dumper;
+    auto* Beam = NewObject<USpotLightComponent>(this);
+    Beam->SetMobility(EComponentMobility::Movable);
+    Beam->SetupAttachment(Parent);
+    // Keep the source just clear of the housing. The lamp follows the same
+    // upper carriage, cab or articulated frame as its physical lens.
+    Beam->SetRelativeLocationAndRotation(LensCm + Aim.Vector() * 5., Aim);
+    Beam->SetIntensityUnits(ELightUnits::Candelas);
+    // At the valley's fixed exposure, short working distances need a much
+    // lower peak than the long throw of a truck's headlights.
+    Beam->SetIntensity(bRoad ? 190.f : Kind==EMudMachine::Excavator ? 44.f : 68.f);
+    Beam->SetLightColor(FLinearColor(1.f,.936f,.83f));
+    Beam->SetAttenuationRadius(bRoad ? 2550.f : 1650.f);
+    Beam->SetInnerConeAngle(bRoad ? 11.f : 14.f);
+    Beam->SetOuterConeAngle(bRoad ? 27.f : 34.f);
+    Beam->SetSourceRadius(3.2f);
+    Beam->SetCastShadows(true);
+    Beam->SetVolumetricScatteringIntensity(.075f);
+    Beam->SetMaxDrawDistance(6500.f);
+    Beam->SetMaxDistanceFadeRange(1400.f);
+    Beam->SetVisibility(false);
+    Beam->RegisterComponent();
+    WorkBeams.Add(Beam);
+}
+
+void AMudMachine::SetWorkLights(bool bOn)
+{
+    if (bWorkLightsOn == bOn) return;
+    bWorkLightsOn = bOn;
+    for (const auto& Beam : WorkBeams)
+        Beam->SetVisibility(bOn);
+    // Slot 5 is independent of surface deposits (0..2) and metric scale (4).
+    for (const auto& Surface : LampSurfaces)
+        Surface->SetCustomPrimitiveDataFloat(5, bOn ? 1.f : 0.f);
+}
+
 void AMudMachine::UpdateCabInstruments()
 {
     if (CabWheel)
@@ -596,9 +638,7 @@ void AMudMachine::BuildExcavatorBody(const TCHAR* Paint)
     Part(TEXT("Cube"), TEXT("Steel"), Turret, {-6, -118, 38}, {0.48, 0.23, 0.067});
     Part(TEXT("Cylinder"), TEXT("Chassis"), Turret, {Rear + 58, 61, 139}, {0.16, 0.16, 0.50});
     Part(TEXT("Cylinder"), TEXT("Steel"), Turret, {Rear + 58, 61, 166}, {0.21, 0.21, 0.045}, FRotator(17, 0, 0));
-    Part(TEXT("Cube"), TEXT("Chassis"), Turret, {85, -94, 239}, {0.13, 0.26, 0.12});
-    Part(TEXT("Cube"), TEXT("Headlight"), Turret, {92, -94, 239}, {0.025, 0.22, 0.093});
-    Part(TEXT("Cube"), TEXT("RedLamp"), Turret, {Rear - 1, -50, 79}, {0.04, 0.22, 0.085});
+    Part(TEXT("Cube"), TEXT("TailLens"), Turret, {Rear - 1, -50, 79}, {0.04, 0.22, 0.085});
     for (const double Side : {-1.0, 1.0})
     {
         MachineMark(*this, Turret, TEXT("EC300E"), {Rear + 89, Side * 117, 103}, Side * 90, 15, FColor(34, 37, 39));
@@ -749,9 +789,15 @@ void AMudMachine::BuildDozerBody(const TCHAR* Paint)
         Handrails.Tube(GrabRail, 1.9);
 
         Part(TEXT("Cube"), TEXT("Chassis"), Frame, {173, Side * 59, 219}, {0.13, 0.18, 0.13});
-        Part(TEXT("Cube"), TEXT("Headlight"), Frame, {180, Side * 59, 219}, {0.027, 0.13, 0.088});
+        // Project from the grille. Cab-roof beams hit the D6 hood before
+        // they reach the cut, washing out the operator's near field.
+        const FVector FrontLight(180, Side * 59, 219);
+        Part(TEXT("Cube"), TEXT("WorkLens"), Frame, FrontLight, {0.027, 0.13, 0.088});
+        AddWorkBeam(Frame, FrontLight, FRotator(-13, Side*12, 0));
         Part(TEXT("Cube"), TEXT("Chassis"), Frame, {-158, Side * 74, 321}, {0.14, 0.20, 0.12});
-        Part(TEXT("Cube"), TEXT("Headlight"), Frame, {-166, Side * 74, 321}, {0.025, 0.15, 0.085});
+        const FVector RearLight(-166, Side * 74, 321);
+        Part(TEXT("Cube"), TEXT("WorkLens"), Frame, RearLight, {0.025, 0.15, 0.085});
+        AddWorkBeam(Frame, RearLight, FRotator(-29, 180 + Side * 6, 0));
     }
     RepeatedBoxes(TEXT("Chassis"), Frame, Louvers);
     Part(TEXT("Sphere"),TEXT("Steel"),DozerPushArms,{DozerPushLength,0,0},{.24,.24,.24});
@@ -1092,8 +1138,8 @@ void AMudMachine::BuildLoaderBody(const TCHAR* Paint)
         Part(TEXT("Cylinder"), TEXT("Steel"), Front, {LoaderRig::Mount.X, Side * 63, LoaderRig::Mount.Z},
             {0.31, 0.31, 0.39}, FRotator(0, 0, 90));
         Part(TEXT("Cube"), TEXT("Chassis"), Front, {110, Side * 79, 164}, {0.28, 0.30, 0.20}, FRotator(0, Side * 8, 0));
-        Part(TEXT("Cube"), TEXT("Headlight"), Front, {125, Side * 78, 164}, {0.044, 0.24, 0.117}, FRotator(0, Side * 8, 0));
-        Part(TEXT("Cube"), TEXT("RedLamp"), RearFrame, {-340, Side * 87, 116}, {0.06, 0.28, 0.115});
+        Part(TEXT("Cube"), TEXT("WorkLens"), Front, {125, Side * 78, 164}, {0.044, 0.24, 0.117}, FRotator(0, Side * 8, 0));
+        Part(TEXT("Cube"), TEXT("TailLens"), RearFrame, {-340, Side * 87, 116}, {0.06, 0.28, 0.115});
         const FVector MirrorStem[] = {{-13, Side * 75, 265}, {-4, Side * 96, 270}, {-5, Side * 117, 268}};
         AccessRails.Tube(MirrorStem, 1.7);
         Part(TEXT("Cube"), TEXT("Chassis"), RearFrame, {-5, Side * 120, 258}, {0.090, 0.16, 0.24}, FRotator(0, Side * 7, 0));
@@ -1109,8 +1155,6 @@ void AMudMachine::BuildLoaderBody(const TCHAR* Paint)
         const FVector Handrail[] = {{-57, Side * 90, 120}, {-61, Side * 94, 146}, {-58, Side * 93, 176},
             {-51, Side * 87, 191}, {-48, Side * 79, 193}};
         AccessRails.Tube(Handrail, 2.0);
-        Part(TEXT("Cube"), TEXT("Chassis"), RearFrame, {-25, Side * 69, 323}, {0.17, 0.24, 0.12});
-        Part(TEXT("Cube"), TEXT("Headlight"), RearFrame, {-16, Side * 69, 323}, {0.022, 0.17, 0.078});
     }
     auto* LiftLines = Skin(*this, BoomPivot);
     LiftPipes.Apply(*LiftLines, 0, TEXT("Steel"));
@@ -1200,7 +1244,7 @@ void AMudMachine::BuildTruckBody(const TCHAR* Paint)
             {392, Side * 81, 140.2}, FVector::ForwardVector);
         Lamps.Quad(Turn, {392, Side * 115, 133}, {392, Side * 115, 136.2},
             Turn + FVector(0, 0, 3.2), FVector::ForwardVector);
-        Part(TEXT("Cube"), TEXT("AmberLamp"), Frame, {359, Side * 125, 128}, {0.11, 0.021, 0.054});
+        Part(TEXT("Cube"), TEXT("MarkerLens"), Frame, {359, Side * 125, 128}, {0.11, 0.021, 0.054});
         MachineMark(*this, Frame, TEXT("FMX"), {329, Side * 121, 164}, Side * 90, 8);
         Part(TEXT("Cube"), TEXT("Chassis"), Frame, {169, Side * 122, 179}, {0.17, 0.028, 0.061});
         const FVector MirrorArm[] = {{348, Side * 118, 264}, {350, Side * 134, 274}, {350, Side * 148, 274}};
@@ -1244,7 +1288,7 @@ void AMudMachine::BuildTruckBody(const TCHAR* Paint)
     Fenders.Apply(*WheelCovers, 0, TEXT("Chassis"));
     WheelCovers->RegisterComponent();
     auto* Lights = Skin(*this, Frame);
-    Lamps.Apply(*Lights, 0, TEXT("Headlight"));
+    Lamps.Apply(*Lights, 0, TEXT("WorkLens"));
     Lights->RegisterComponent();
     RepeatedBoxes(TEXT("Chassis"), Frame, FrameRails);
     RepeatedBoxes(TEXT("WornSteel"), Frame, SideSteps);
@@ -1268,8 +1312,8 @@ void AMudMachine::BuildTruckBody(const TCHAR* Paint)
     {
         Part(TEXT("Cube"), TEXT("Steel"), Frame, {-380, Side * 73, 80}, {0.18, 0.16, 0.52}, FRotator(17, 0, 0));
         Part(TEXT("Cube"), TEXT("Chassis"), Frame, {-401, Side * 103, 94}, {0.15, 0.43, 0.22});
-        Part(TEXT("Cube"), TEXT("RedLamp"), Frame, {-410, Side * 105, 96}, {0.073, 0.25, 0.11});
-        Part(TEXT("Cube"), TEXT("AmberLamp"), Frame, {-410, Side * 121, 96}, {0.073, 0.055, 0.11});
+        Part(TEXT("Cube"), TEXT("TailLens"), Frame, {-410, Side * 105, 96}, {0.073, 0.25, 0.11});
+        Part(TEXT("Cube"), TEXT("MarkerLens"), Frame, {-410, Side * 121, 96}, {0.073, 0.055, 0.11});
     }
 }
 
@@ -1347,10 +1391,10 @@ void AMudMachine::BuildHaulerBody(const TCHAR* Paint)
         Part(TEXT("Cube"), Paint, Root, {282, Side * 109, 155}, {0.67, 0.017, 0.033}, FRotator(-12, 0, 0));
         Part(TEXT("Cube"), TEXT("Ochre"), Root, {107, Side * 107, 183}, {0.044, 0.044, 0.92});
         Part(TEXT("Cube"), TEXT("Ochre"), Root, {107, Side * 127, 228}, {0.044, 0.44, 0.044});
-        Part(TEXT("Cube"), TEXT("Headlight"), Root, {332, Side * 98, 111}, {0.055, 0.29, 0.10});
-        Part(TEXT("Cube"), TEXT("AmberLamp"), Root, {330, Side * 117, 111}, {0.055, 0.073, 0.10});
+        Part(TEXT("Cube"), TEXT("WorkLens"), Root, {332, Side * 98, 111}, {0.055, 0.29, 0.10});
+        Part(TEXT("Cube"), TEXT("MarkerLens"), Root, {330, Side * 117, 111}, {0.055, 0.073, 0.10});
         Part(TEXT("Cube"), TEXT("Chassis"), Root, {218, Side * 78, 278}, {0.14, 0.27, 0.15});
-        Part(TEXT("Cube"), TEXT("Headlight"), Root, {226, Side * 78, 278}, {0.025, 0.21, 0.10});
+        Part(TEXT("Cube"), TEXT("WorkLens"), Root, {226, Side * 78, 278}, {0.025, 0.21, 0.10});
         Part(TEXT("Cube"), TEXT("Steel"), Root, {102, Side * 123, 111}, {0.32, 0.24, 0.07});
         Part(TEXT("Cube"), TEXT("Steel"), Root, {99, Side * 126, 92}, {0.28, 0.20, 0.07});
         Part(TEXT("Cube"), TEXT("Chassis"), Root, {205, Side * 120, 243}, {0.055, 0.62, 0.05});
@@ -1389,8 +1433,8 @@ void AMudMachine::BuildHaulerBody(const TCHAR* Paint)
         Part(TEXT("Cube"), TEXT("Chassis"), TipBed, {207, Side * 131, 58}, {1.73, 0.038, 0.36});
         MachineMark(*this, TipBed, TEXT("VOLVO  A30G"), {207, Side * 134, 58}, Side * 90, 20);
         Part(TEXT("Cube"), TEXT("Chassis"), RearFrame, {DumperBedHingeCm - 5, Side * 108, 100}, {0.16, 0.41, 0.22});
-        Part(TEXT("Cube"), TEXT("RedLamp"), RearFrame, {DumperBedHingeCm - 15, Side * 111, 103}, {0.06, 0.19, 0.11});
-        Part(TEXT("Cube"), TEXT("AmberLamp"), RearFrame, {DumperBedHingeCm - 15, Side * 123, 103}, {0.06, 0.060, 0.11});
+        Part(TEXT("Cube"), TEXT("TailLens"), RearFrame, {DumperBedHingeCm - 15, Side * 111, 103}, {0.06, 0.19, 0.11});
+        Part(TEXT("Cube"), TEXT("MarkerLens"), RearFrame, {DumperBedHingeCm - 15, Side * 123, 103}, {0.06, 0.060, 0.11});
         Part(TEXT("Cube"), TEXT("Steel"), RearFrame, {DumperBedHingeCm - 15, Side * 98, 103}, {0.06, 0.065, 0.084});
         Part(TEXT("Cube"), TEXT("Rubber"), RearFrame, {-277, Side * 122, 72}, {0.057, 0.51, 0.48}, FRotator(-8, 0, 0));
     }
@@ -1438,8 +1482,8 @@ void AMudMachine::BuildMachineDetails(const TCHAR* Paint)
         {
             Rails(Root,TEXT("Chassis"),{{-194,89*S,165},{-194,89*S,207},{-189,90*S,217},{-174,91*S,222},{-160,85*S,218}},2.3);
             Box(Root,TEXT("Chassis"),{-239,74*S,145},{12,31,17});
-            Box(Root,TEXT("RedLamp"),{-246,74*S,147},{3,23,7});
-            Box(Root,TEXT("AmberLamp"),{-246,74*S,140},{3,23,4});
+            Box(Root,TEXT("TailLens"),{-246,74*S,147},{3,23,7});
+            Box(Root,TEXT("MarkerLens"),{-246,74*S,140},{3,23,4});
             Box(Root,TEXT("WornSteel"),{-221,S*94,121},{31,11,11});
             const FVector2D Rib[]={{4,-7},{106,-7},{246,-6},{302,-4},{302,6},{246,9},{106,11},{4,7}};
             BevelBody(DozerPushArms,TEXT("Ochre"),Rib,S*166,1.9,1,true);
@@ -1472,8 +1516,8 @@ void AMudMachine::BuildMachineDetails(const TCHAR* Paint)
             for(double X:{-51.,-19.})
                 Rails(RearFrame,TEXT("Chassis"),{{X,S*78,145},{X,S*95,120},{X,S*105,98},{X,S*110,71}},3.1);
             Box(RearFrame,TEXT("Chassis"),{-313,S*89,130},{27,32,28});
-            Box(RearFrame,TEXT("RedLamp"),{-328,S*90,133},{4,21,9});
-            Box(RearFrame,TEXT("AmberLamp"),{-328,S*90,123},{4,21,6});
+            Box(RearFrame,TEXT("TailLens"),{-328,S*90,133},{4,21,9});
+            Box(RearFrame,TEXT("MarkerLens"),{-328,S*90,123},{4,21,6});
             Box(RearFrame,TEXT("Rubber"),{-242,S*108,92},{6,56,57},FRotator(-9,0,0));
             const FVector2D SideWear[]={{39,52},{63,23},{104,-16},{144,-48},{119,-48},{73,-13},{43,12},{34,37}};
             BevelBody(Tool,TEXT("Chassis"),SideWear,S*145,1.7,.8,true);
@@ -1498,7 +1542,7 @@ void AMudMachine::BuildMachineDetails(const TCHAR* Paint)
             TArray<FTransform> Slots;
             for(int32 I=0;I<12;++I)Slots.Emplace(FRotator(13,0,0),FVector(-211+I*6.,137*S,77),FVector(.025,.024,.40));
             RepeatedBoxes(TEXT("Steel"),Turret,Slots);
-            Box(Turret,TEXT("RedLamp"),{-249,S*93,49},{8,24,8});
+            Box(Turret,TEXT("TailLens"),{-249,S*93,49},{8,24,8});
             Pin(BoomPivot,StickMount+FVector(0,24*S,0),26,5,TEXT("Chassis"));
             Pin(BoomPivot,StickMount+FVector(0,27*S,0),15,3,TEXT("Steel"));
             Pin(StickPivot,BucketMount+FVector(0,18*S,0),15,5,TEXT("Chassis"));
@@ -1534,7 +1578,7 @@ void AMudMachine::BuildMachineDetails(const TCHAR* Paint)
             auto* Guard=Skin(*this,Root);Arch.Apply(*Guard,0,Paint);Guard->RegisterComponent();
             Rails(Root,TEXT("Ochre"),{{114,144*S,108},{114,144*S,183},{130,143*S,204},{190,142*S,204},{216,139*S,184},{232,132*S,140}},2.1);
             Box(Root,TEXT("Chassis"),{330,99*S,113},{12,38,21});
-            Box(Root,TEXT("Headlight"),{337,99*S,113},{4,27,12});
+            Box(Root,TEXT("WorkLens"),{337,99*S,113},{4,27,12});
             Box(RearFrame,TEXT("Chassis"),{-13,121*S,116},{34,65,21});
             Pin(RearFrame,{-13,143*S,120},23,28,TEXT("Steel"));
             Pin(TipBed,{176,141*S,44},25,26,TEXT("Chassis"));
@@ -1557,16 +1601,18 @@ void AMudMachine::BuildMachineDetails(const TCHAR* Paint)
         Box(TipBed,TEXT("Steel"),{501,0,116},{17,51,24});
         for(double S:{-1.,1.})
         {
-            Rails(Root,TEXT("Headlight"),{{393,85*S,143},{394,96*S,121},{394,115*S,125}},2.4);
+            Rails(Root,TEXT("WorkLens"),{{393,85*S,143},{394,96*S,121},{394,115*S,125}},2.4);
             Box(Root,TEXT("Chassis"),{391,S*107,97},{12,40,20});
-            Box(Root,TEXT("Headlight"),{398,S*108,97},{3,23,8});
-            Box(Root,TEXT("AmberLamp"),{354,S*93,324},{8,19,6});
+            const FVector Lens(398,S*108,97);
+            Box(Root,TEXT("WorkLens"),Lens,{3,23,8});
+            AddWorkBeam(Root,Lens,FRotator(-7.,S*3.,0));
+            Box(Root,TEXT("MarkerLens"),{354,S*93,324},{8,19,6});
             Rails(Root,TEXT("Chassis"),{{170,S*120,139},{168,S*132,172},{169,S*132,211},{174,S*123,220}},2.4);
             for(double X:{TruckFirstRearAxleCm,TruckSecondRearAxleCm})
                 Box(Root,TEXT("Rubber"),{X-58,98*S,52},{6,59,63},FRotator(-6,0,0));
             Box(TruckTailgate,TEXT("Steel"),{-11,S*112,-48},{14,14,109});
             Pin(TruckTailgate,{0,S*127,0},17,21,TEXT("Steel"));
-            Box(TruckTailgate,TEXT("RedLamp"),{-19,S*101,-81},{3,26,6});
+            Box(TruckTailgate,TEXT("TailLens"),{-19,S*101,-81},{3,26,6});
             Box(TipBed,TEXT("Steel"),{486,S*111,126},{29,9,25});
         }
         for(double Z:{-8.,-92.})Box(TruckTailgate,TEXT("Steel"),{-11,0,Z},{11,225,12});
@@ -1622,8 +1668,13 @@ void AMudMachine::BuildCabDetails(USceneComponent* Cab,FVector Size,double Rake)
         for(int32 I=-4;I<=4;++I)Vents.Emplace(FRotator::ZeroRotator,FVector(X-Rake-26.2,S*Y*.51+I*3.,H-6),FVector(.011,.013,.067));
         if(!Truck)
         {
-            Part(TEXT("Cube"),TEXT("Chassis"),Cab,{X-Rake+6,S*(Y-17),H+4},{.15,.22,.11});
-            Part(TEXT("Cube"),TEXT("Headlight"),Cab,{X-Rake+14,S*(Y-17),H+4},{.018,.17,.072});
+            const bool bHaul = Kind == EMudMachine::Dumper;
+            const FRotator Aim(bHaul ? -15. : -19., S*10. + (Kind==EMudMachine::Excavator ? -6. : 0.), 0);
+            const FVector Housing(X-Rake+7,S*(Y-17),H+5);
+            const FVector Lens = Housing + Aim.Vector()*8.;
+            Part(TEXT("Cube"),TEXT("Chassis"),Cab,Housing,{.15,.22,.11},Aim);
+            Part(TEXT("Cube"),TEXT("WorkLens"),Cab,Lens,{.018,.17,.072},Aim);
+            if(Kind!=EMudMachine::Dozer) AddWorkBeam(Cab,Lens,Aim);
         }
     }
     RepeatedBoxes(TEXT("CabFloor"),Cab,Vents)->SetCastShadow(false);
@@ -1637,7 +1688,7 @@ void AMudMachine::BuildCabDetails(USceneComponent* Cab,FVector Size,double Rake)
     if(!Truck)
     {
         Part(TEXT("Cylinder"),TEXT("Chassis"),Cab,{-X+26,Y-27,H+15},{.16,.16,.12});
-        Part(TEXT("Cylinder"),TEXT("AmberLamp"),Cab,{-X+26,Y-27,H+26},{.137,.137,.14});
-        Part(TEXT("Sphere"),TEXT("AmberLamp"),Cab,{-X+26,Y-27,H+33},{.136,.136,.047});
+        Part(TEXT("Cylinder"),TEXT("MarkerLens"),Cab,{-X+26,Y-27,H+26},{.137,.137,.14});
+        Part(TEXT("Sphere"),TEXT("MarkerLens"),Cab,{-X+26,Y-27,H+33},{.136,.136,.047});
     }
 }

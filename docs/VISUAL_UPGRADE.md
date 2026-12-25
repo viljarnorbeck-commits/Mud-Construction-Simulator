@@ -1,8 +1,61 @@
 # Visuell uppgradering av Valley
 
-Se [slutkontrollen](#slutkontroll-i-windows) för det testade Windows-paketet, spelbilderna och de sista mätningarna. Tidigare avsnitt beskriver delbyggen.
+Se [material och ljus i Valley](#material-och-ljus-i-valley) för de senaste spelbilderna, inställningarna och mätningarna. [Slutkontrollen i Windows](#slutkontroll-i-windows) längre ned gäller ett tidigare bygge med en annan grafikdrivrutin.
 
 Målet är att kunna läsa skärdjup, fukt, last och markkontakt från förarens vanliga avstånd. Utgå från samma dal, maskinmått och deformerbara mark i varje steg.
+
+## Material och ljus i Valley
+
+Välj **F8** för högsta kvalitet med 100 % intern upplösning. **L** växlar arbetsbelysningen på den valda maskinen. Varje maskin sparar sitt eget läge. En äldre sparfil utan fältet `workLights` startar med lamporna släckta.
+
+| Område | Så fungerar det i spelet |
+| --- | --- |
+| Brus, normaler och råhet | Markens större färgfält, materialgränser och fina korn ligger i världskoordinater. Spår, schakt, packning och fukt styr ytan även efter arbete. Stenar projiceras från tre håll. Bark och fordonsdelar använder lokala UV-koordinater. Normalerna filtreras i BC5 och råhet läses linjärt. Små detaljer tonas ned med avståndet. |
+| Skymning och mjuka skuggor | Materialen dämpar indirekt ljus i små fördjupningar. SSGI hanterar större former. SSAO har 46 cm radie när reservvägen används. Solens vinkelstorlek är 1,08°. F8 använder virtuella skuggkartor med 8 strålar och 6 prov per stråle, plus korta kontaktskuggor på maskinerna. |
+| Ljusgenomsläpp och kantljus | Gräs och kronor använder Two Sided Foliage. Lack, glas och vatten får vinkelberoende reflexer från Unreals materialmodell. Glasets täthet ökar vid sned sikt genom rutan. |
+| Vattenreflexer | UE 5.7.4:s deferred-väg för Single Layer Water saknar ett steg för plana reflexer i `SingleLayerWaterRendering.cpp` och `SingleLayerWaterComposite.usf`. Vattnet använder tidsfiltrerade skärmreflexer, himmelsljus, strömstyrda normaler och absorption. Föremål utanför bilden kan saknas i reflexen. |
+| Ljus på botten | `MudWaterLight.cpp` uppdaterar vattennivå och grumlighet i ett lokalt fält på 96 × 96 m. En ljusfunktion på solen jämför vattenytan med mottagarens aktuella höjd. Två rörliga mönster tonas ned i skugga, i grumligt vatten och på djupet. Jämför med startflaggan `-MudNoCaustics`. |
+| Luft och lampor | F8 har volymdimma ut till 145 m med 12 pixlar per cell och 96 djupsteg. F4 och F7 behåller höjddimman. Exponeringen är låst med +0,28 EV kompensation. Bländningens styrka är 0,235 med tröskel 1,35. Samma reglage styr ljuskäglor, lampglas och kontrollampa. |
+
+### Granskning och mätningar
+
+Jämför [arbetsplatsen](qa/optics-valley.jpg) och [omgivningen](qa/optics-environment.jpg). Vänster kolumn visar föregående paket, höger kolumn det nya ljuset. Båda använder samma kameror, 1280 × 720, F8, 100 % renderingsskala och TSR. SSGI höjdes från 2 till 3 och skärmreflexerna från 3 till 4. Hörn, grenar och en del berg är fortfarande kantiga på nära håll.
+
+Kör `./tools/build-windows.ps1 -Target Game` från projektroten. Texturer, material och kartan återskapas före paketeringen. [Ytornas ursprung och användningsvillkor](../art/surfaces/SOURCES.md) omfattar även den genererade barken. Använd en ny utdatakatalog per prov.
+
+```powershell
+./tools/verify-valley.ps1 -Output Saved/VisualUpgrade/NextQA
+./tools/render-material-review.ps1 -Lighting -Offscreen -Width 1280 -Height 720 -Output Saved/VisualUpgrade/NextLight
+./tools/render-material-review.ps1 -Environment -Offscreen -Width 1280 -Height 720 -Output Saved/VisualUpgrade/NextWater
+./tools/render-material-review.ps1 -Work -Offscreen -Width 960 -Height 540 -Output Saved/VisualUpgrade/NextWork
+# Sätt $paket till Windows-katalogen från bygget.
+./tools/measure-valley.ps1 -Package $paket -Preset Quality -Seconds 10 -Approach -Output Saved/Performance/NextQuality
+./tools/measure-valley.ps1 -Package $paket -Preset Performance -Width 3840 -Seconds 10 -Approach -Output Saved/Performance/Next4K
+```
+
+[Arbetsföljden](qa/optics-work.jpg) visar två bladlägen, upptag, lastning, transport, tippning, utjämning och körning i vatten. Den kördes i spelet med skriptade reglage och omplacering mellan momenten. D6 sköt jord framför bladet. L120H tog upp 1,6573 m³, A30G tog emot lika mycket och körde 14,596 m. Efter tippning och planering sparades terrängen till disk, ändrades och laddades tillbaka. Alla 4 218 mätpunkter för höjd och vatten stämde och massfelet var under 0,000001 ton. Fallande material bildar fortfarande ibland rundade klumpar.
+
+Sex Unreal-prov, tolv fristående C++-prov och båda världstesterna i Node gick igenom. Terrängprovet hittade inga lodräta eller degenererade trianglar i de granskade områdena. D6 körde 30,01 m över lösa högar och flyttade 42,24 m³ i det separata schaktprovet. Geometriprovet kontrollerade 17 340 bladlägen. Vid lastning av 1,236 m³ hade skopan minst 6,80 cm frigång mot A30G och 2,02 cm mot FMX. Vid södra vadet kom lastad FMX 0 m före åtgärd och 58,031 m efter omladdning av vägen. Större delen av vägfyllningen lades ut via terrängsystemet.
+
+I miljöprovet följde vattenlinjen grävning och återfyllning (djup 0 → 1,60 → 0 m). Inga glipor hittades i 5 950 strandprov. Vid 28 cm djup syntes det rörliga ljusmönstret på solbelyst grus. Vid växling av effekten ändrades medelvärdet i grön kanal med cirka 8 av 255 steg på gruset och mindre än 0,1 steg i lastbilens skugga, på lera och på torr mark.
+
+[Maskinernas ljus](qa/optics-light.jpg) visar D6 släckt och tänd, två förarvyer och övriga tre maskiner. Den mörka jämförelsen sänker enbart sol och himmelsljus i testet. D6 fick flyttade lampor för att undvika reflexer i motorhuven. Instrumentens belysta text använder samma kantberäkning som motorns RobotoDistanceField. De 70 registrerade arbetsbilderna hade identiska positioner, reglagevärden, last och exponering före och efter.
+
+Windows-paketet `0.1.1-ea3e5cba1c` innehåller alla 140 genererade resurser enligt cook och paketeringslista. UE 5.7.4 rapporterade tre ospecificerade `Condition failed` innan kartan öppnades i editorn. Cook avslutades med noll fel och fyra varningar om städning av temporära mappar. Bilderna av arbetskedjan och miljön togs före den sista justeringen av instrumentens text. Alla 105 ljusbilder och prestandaproven kördes om i slutpaketet.
+
+#### Bildtider i Windows
+
+RTX 4070 Laptop, 8 188 MiB, drivrutin 621.47. DX12, renderat utan synligt fönster, ett varv med fyra scener à 10 sekunder. De första tre sekunderna i varje scen uteslöts. FPS är antalet bilder delat med deras sammanlagda tid. P99 är 99:e percentilen av samtliga uppmätta bildtider. Grafikminnet avser högsta avlästa värde på hela kortet under respektive körning. [Mätvärden per scen](qa/optics-performance.csv) visar även CPU- och GPU-tider.
+
+| Paket och profil | Bild / intern upplösning | FPS | Medel / P99 | Grafikminne |
+| --- | --- | ---: | ---: | ---: |
+| F8 före (7ab1880a07) | 1920 × 1080 / 1920 × 1080 | 23,84 | 41,94 / 78,16 ms | 1 559 MiB |
+| Ny F8 | 1920 × 1080 / 1920 × 1080 | 20,59 | 48,56 / 76,36 ms | 1 585 MiB |
+| Ny F7 | 3840 × 2160 / 2240 × 1260 | 22,88 | 43,71 / 84,76 ms | 1 606 MiB |
+
+Den nya F8-profilen gav 13,6 % lägre FPS än föregående paket i det här provet. Nvidia rapporterade en effektgräns på 20 W vid mätningen, jämfört med 60 W som standard. Ett tidigare referensprov med högre effekt uteslöts. Vattnet var tyngst med 59,81 ms GPU-tid i F8. Vid det obearbetade vadet stod fordonet i praktiken stilla efter infarten. 120 FPS uppnåddes inte. Korta prov säger inget om stabiliteten under flera timmars spel.
+
+I det vanliga Windows-fönstret provades Tab, L på samtliga fem maskiner, C, sänkning av lastarens bom och Esc med pausmenyns tre knappar. F5 följt av släckning och F9 återställde dumperns ljus och kontrollampa. Testvärlden sparades med fem tända maskiner. Den ordinarie sparfilens kontrollsumma ändrades inte.
 
 ## Bildreferenser som granskats
 

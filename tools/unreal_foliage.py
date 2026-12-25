@@ -18,16 +18,26 @@ def pine_canopy(seed, slender):
         c, s = math.cos(angle), math.sin(angle)
         first = len(vertices)
         bank = rng.uniform(-.45,.45)
-        for t, half in ((0, .08), (.33, 1), (.68, .87), (1, .11)):
+        # A curved rachis and asymmetric tips keep the card edges out of the
+        # silhouette. Keep a second random stream so the tree layout and all
+        # its existing tier/branch variations survive the extra section.
+        bend = math.sin(angle*5.2+base*.097)*.13
+        sections = ((0,.12),(.25,.91),(.51,1.),(.78,.68),(1,.07))
+        local = random.Random(seed+first)
+        for t, half in sections:
             x = start + span*t
             z = base + lift*t - droop*t*t
             for side in (-1, 0, 1):
-                y = width*half*side*rng.uniform(.78, 1.14)
-                vertices.append((c*x-s*y, s*x+c*y, z-abs(y)*.59+bank*y+rng.uniform(-6, 6)))
+                jitter = local if t==.51 else rng
+                y = width*half*side*jitter.uniform(.78, 1.14)
+                sway = y + span*bend*t*t
+                vertices.append((c*x-s*sway, s*x+c*sway,
+                                 z-abs(y)*(.41+.32*t)+bank*y+jitter.uniform(-4, 4)))
                 uv.append((.5+.5*side, t))
-        for i in (0, 1, 3, 4, 6, 7):
-            a = first+i
-            faces.extend(((a,a+3,a+1), (a+1,a+3,a+4)))
+        for row in range(len(sections)-1):
+            for side in range(2):
+                a = first+3*row+side
+                faces.extend(((a,a+3,a+1), (a+1,a+3,a+4)))
     count = 11 if slender else 9
     for tier in range(count):
         f = tier/count
@@ -209,8 +219,8 @@ def build_foliage(asset_tools):
     unreal.SystemLibrary.execute_console_command(None, "Interchange.FeatureFlags.Import.SyncToBrowser 0")
     with tempfile.TemporaryDirectory(prefix="MudFoliage-") as folder:
         directory = Path(folder)
-        import_mesh(asset_tools, directory, "PineCanopy", pine_canopy(495,False))
-        import_mesh(asset_tools, directory, "SpruceCanopy", pine_canopy(913,True))
+        import_mesh(asset_tools, directory, "PineCanopy", pine_canopy(495,False),smooth=True)
+        import_mesh(asset_tools, directory, "SpruceCanopy", pine_canopy(913,True),smooth=True)
         import_mesh(asset_tools, directory, "ValleyTrunk",
                     rings([(-54,74),(-48,59),(-41,49),(-17,41),(17,26),(40,12),(50,4)],15,30),True)
         import_mesh(asset_tools, directory, "ValleyBoulder",

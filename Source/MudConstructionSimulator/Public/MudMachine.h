@@ -16,6 +16,7 @@ class UProceduralMeshComponent;
 class UInstancedStaticMeshComponent;
 class UTextRenderComponent;
 class UMeshComponent;
+class USpotLightComponent;
 class UBoxComponent;
 enum class EMudMachine : uint8 { Dozer, Excavator, Dumper, Truck, Loader };
 
@@ -65,6 +66,8 @@ public:
     USceneComponent* GetDriverSeat() const { return DriverSeat; }
     bool BlocksPedestrian(FVector2D Point, double Height, double Radius) const;
     void UpdateCabInstruments();
+    void SetWorkLights(bool bOn);
+    bool WorkLightsOn() const { return bWorkLightsOn; }
     void SoilTool(const Earthwork::Load& Load, double Moisture);
     void AgeFinish(double Dt);
     void SaveFinish(class FJsonObject& Row) const;
@@ -119,6 +122,10 @@ private:
     FFinishGroup FinishGroups[MachineFinish::Count];
     double FinishTime=0,FinishDistance=0;
     void BindFinish();
+    void AddWorkBeam(USceneComponent* Parent, FVector LensCm, FRotator Aim);
+    UPROPERTY() TArray<TObjectPtr<USpotLightComponent>> WorkBeams;
+    UPROPERTY() TArray<TObjectPtr<UMeshComponent>> LampSurfaces;
+    bool bWorkLightsOn = false;
     void ApplyFinish();
     void RoadFinish(const AMudTerrain& Terrain,double Dt,double Distance);
     struct FWheelRig

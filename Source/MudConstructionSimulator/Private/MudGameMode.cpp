@@ -2,6 +2,9 @@
 
 #include "Camera/CameraComponent.h"
 #include "Components/InputComponent.h"
+#include "Components/SpotLightComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Materials/MaterialInterface.h"
 #include "Components/PoseableMeshComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Dom/JsonObject.h"
@@ -110,22 +113,45 @@ bool TestVehicleSwitch(AMudOperator& Operator, APlayerController& Controller)
     auto* Bindings = NewObject<UInputComponent>(&Operator);
     Operator.SetupPlayerInputComponent(Bindings);
     const TArray<UInputComponent*> Stack{Bindings};
-    const auto SendTab = [&](EInputEvent Event)
+    const auto Send = [&](FKey Key, EInputEvent Event)
     {
-        PlayerInput->InputKey(FInputKeyEventArgs(nullptr, FInputDeviceId::CreateFromInternalId(0), EKeys::Tab, Event, FPlatformTime::Cycles64()));
+        PlayerInput->InputKey(FInputKeyEventArgs(nullptr, FInputDeviceId::CreateFromInternalId(0), Key, Event, FPlatformTime::Cycles64()));
         PlayerInput->ProcessInputStack(Stack, FixedStep, false);
     };
     int32 Expected = Fleet.IndexOfByKey(Operator.GetMachine());
     for (int32 Step = 0; Step < Fleet.Num() + 1; ++Step)
     {
         Expected = (Expected + 1) % Fleet.Num();
-        SendTab(IE_Pressed);
+        Send(EKeys::Tab,IE_Pressed);
         if (Operator.GetMachine() != Fleet[Expected])
             return false;
-        SendTab(IE_Repeat);
-        SendTab(IE_Released);
+        Send(EKeys::Tab,IE_Repeat);
+        Send(EKeys::Tab,IE_Released);
         if (Operator.GetMachine() != Fleet[Expected])
             return false;
+        auto* Machine = Operator.GetMachine();
+        TInlineComponentArray<USpotLightComponent*> Beams(Machine);
+        TInlineComponentArray<UStaticMeshComponent*> Parts(Machine);
+        if (Beams.Num() < 2) return false;
+        for (bool bOn : {true,false})
+        {
+            Send(EKeys::L,IE_Pressed);
+            Send(EKeys::L,IE_Released);
+            if (Machine->WorkLightsOn() != bOn) return false;
+            for (const auto* Beam : Beams)
+                if (!Beam->GetAttachParent() || Beam->IsVisible() != bOn || !Beam->CastShadows || Beam->Intensity <= 0)
+                    return false;
+            int32 Lenses = 0;
+            for (auto* Part : Parts)
+            {
+                const auto* Mat = Part->GetMaterial(0);
+                if (!Mat || Mat->GetFName() != TEXT("WorkLens")) continue;
+                ++Lenses;
+                const auto& Data = Part->GetCustomPrimitiveData().Data;
+                if (!Data.IsValidIndex(5) || Data[5] != (bOn ? 1.f : 0.f)) return false;
+            }
+            if (Lenses < Beams.Num()) return false;
+        }
     }
     return true;
 }
@@ -760,7 +786,7 @@ void AMudOperator::BeginPlay()
         const bool bTabSwitch = PC && !Fleet.IsEmpty() && TestVehicleSwitch(*this, *PC);
         bPassed &= bTabSwitch;
         bPassed &= Terrain->ValidateSurfaceRendering(XY(Terrain->Start));
-        UE_LOG(LogTemp, Display, TEXT("Tab vehicle switching: %s"), bTabSwitch ? TEXT("passed") : TEXT("failed"));
+        UE_LOG(LogTemp, Display, TEXT("Tab vehicle switching and L work lights: %s"), bTabSwitch ? TEXT("passed") : TEXT("failed"));
         UE_LOG(LogTemp, Display, TEXT("Earthwork surface finish: fill %d, cut %d, save %d"), bFillFinish, bCutFinish, bSavedFinish);
         FString Report;
         if (FParse::Value(FCommandLine::Get(), TEXT("MudSmokeReport="), Report))
@@ -1238,6 +1264,17 @@ void AMudOperator::SwitchCamera()
     Audio->Interface(TEXT("Switch"));
 }
 
+void AMudOperator::ToggleWorkLights()
+{
+    if (bPauseMenuOpen) return;
+    if (auto* Machine = GetMachine())
+    {
+        Machine->SetWorkLights(!Machine->WorkLightsOn());
+        Audio->Interface(TEXT("Switch"));
+        Notify(Machine->WorkLightsOn() ? TEXT("Work lights on") : TEXT("Work lights off"));
+    }
+}
+
 void AMudOperator::SwitchMap()
 {
     bShowMap = !bShowMap;
@@ -1531,6 +1568,7 @@ bool AMudOperator::WriteProgress() const
         Row->SetNumberField(TEXT("swing"), Machine->Swing);
         Row->SetNumberField(TEXT("blade"), Machine->Blade);
         Row->SetNumberField(TEXT("bladeYaw"), Machine->BladeYaw);
+        Row->SetBoolField(TEXT("workLights"), Machine->WorkLightsOn());
         Machine->SaveFinish(*Row);
         Row->SetNumberField(TEXT("cargoWet"),Machine->CargoWet);
         Row->SetNumberField(TEXT("loadX"),Machine->BedImpact.X);
@@ -1605,6 +1643,7 @@ bool AMudOperator::RestoreProgress()
         int32 RolledSide;
         Earthwork::Load Cargo;
         MachineFinish::State Finish{};
+        bool bWorkLights = false;
         double CargoWet=0;
         FVector2D Impact=FVector2D(.5,0);
     };
@@ -1619,6 +1658,7 @@ bool AMudOperator::RestoreProgress()
         const TArray<TSharedPtr<FJsonValue>>* Cargo;
         FRestore Entry{};
         if (!(*Vehicles)[Id]->TryGetObject(Row) || !AMudMachine::ReadFinish(**Row,Entry.Finish) ||
+            ((*Row)->HasField(TEXT("workLights")) && !(*Row)->TryGetBoolField(TEXT("workLights"),Entry.bWorkLights)) ||
             !(*Row)->TryGetNumberField(TEXT("x"), Entry.XY.X) || !(*Row)->TryGetNumberField(TEXT("y"), Entry.XY.Y) ||
             !ValidPosition(Entry.XY) || !(*Row)->TryGetNumberField(TEXT("heading"), Entry.Heading) ||
             ((*Row)->HasField(TEXT("articulation")) && (!(*Row)->TryGetNumberField(TEXT("articulation"), Entry.Articulation) ||
@@ -1697,6 +1737,7 @@ bool AMudOperator::RestoreProgress()
         Machine->CargoWet=Entry.CargoWet;
         Machine->BedImpact=Entry.Impact;
         Machine->RestoreFinish(Entry.Finish);
+        Machine->SetWorkLights(Entry.bWorkLights);
         Machine->StopWork();
         Machine->RestoreArticulation(Entry.Articulation);
         Machine->bOtherGroup = Machine->bGrade = false;
@@ -1798,6 +1839,7 @@ void AMudOperator::SetupPlayerInputComponent(UInputComponent* Input)
     Input->BindAction(TEXT("EnterExit"), IE_Pressed, this, &AMudOperator::EnterExit);
     Input->BindAction(TEXT("Swap"), IE_Pressed, this, &AMudOperator::SwapVehicle);
     Input->BindAction(TEXT("Camera"), IE_Pressed, this, &AMudOperator::SwitchCamera);
+    Input->BindAction(TEXT("WorkLights"), IE_Pressed, this, &AMudOperator::ToggleWorkLights);
     Input->BindAction(TEXT("Map"), IE_Pressed, this, &AMudOperator::SwitchMap);
     Input->BindAction(TEXT("Help"), IE_Pressed, this, &AMudOperator::SwitchHelp);
     Input->BindAction(TEXT("PadHydraulics"), IE_Pressed, this, &AMudOperator::PadHydraulicsOn);
@@ -2023,7 +2065,7 @@ void AMudHUD::DrawHUD()
                 (Machine->Kind == EMudMachine::Dozer ? TEXT("Hold mouse + drag up / down  Blade") :
                     (Machine->Kind == EMudMachine::Loader ? TEXT("LMB up/down  Lift    LMB left/right or RMB up/down  Bucket") : TEXT("Mouse  Look around")));
             Label(MouseHelp, Text, W - 353, H - 101);
-            Label(TEXT("C  Camera     9  Survey     Backspace  Recover"), Text, W - 353, H - 80);
+            Label(TEXT("C Camera   L Lights   9 Survey   Backspace Recover"), Text, W - 353, H - 80);
             Label(TEXT("F5/F9 Save/load   F4/F7/F8 Graphics"), Text, W - 353, H - 59);
             Label(TEXT("F1  Controls     F6  Fullscreen     Esc  Menu"), Muted, W - 353, H - 39);
         }

@@ -18,6 +18,9 @@ void AMudMachine::BindFinish()
             auto* Mat=Mesh->GetMaterial(I);
             if(!Mat)continue;
             const auto NameId=Mat->GetFName();
+            if(NameId==TEXT("WorkLens") || NameId==TEXT("TailLens") || NameId==TEXT("MarkerLens") ||
+                NameId==TEXT("CabLCD") || NameId==TEXT("CabTellTale"))
+                LampSurfaces.AddUnique(Mesh);
             Tread|=NameId==TEXT("Tyre");
             Liner|=NameId==TEXT("BedLiner");
             Eligible|=NameId==TEXT("Tyre")||NameId==TEXT("Rubber")||NameId==TEXT("Chassis")||

@@ -3,7 +3,54 @@
 #include "MudTerrain.h"
 #include "LoaderRig.h"
 #include "Camera/CameraComponent.h"
+#include "Misc/FileHelper.h"
+#include "Serialization/JsonSerializer.h"
 #include "UnrealClient.h"
+
+namespace
+{
+// Exercise the exact edits left by the machines, including the shallow
+// strip at the ford. Disturb the graded patch before restoring the file
+// so that a no-op restore cannot pass the comparison.
+bool ReloadWorkSite(AMudTerrain& Ground,const FString& Folder,FVector2D Yard,FVector2D Tip,FVector2D Ford)
+{
+    const FString File=Folder/TEXT("WorkedTerrain.json");
+    const double Mass=Ground.MaterialBalance();
+    const auto Sample=[&]()
+    {
+        TArray<double> Values;
+        for(const auto Point:{Yard,Tip,Ford})
+            for(int32 X=-18;X<=18;++X)
+                for(int32 Y=-9;Y<=9;++Y)
+                {
+                    const auto P=Point+FVector2D(.5*X,.5*Y);
+                    Values.Add(Ground.Height(P));
+                    Values.Add(Ground.WaterDepth(P));
+                }
+        return Values;
+    };
+    const auto Before=Sample();
+    FString Json;
+    if(!FJsonSerializer::Serialize(Ground.SaveTerrain(),TJsonWriterFactory<>::Create(&Json)) ||
+       !FFileHelper::SaveStringToFile(Json,*File)) return false;
+    Earthwork::Load Marker;
+    Marker.Add(Earthwork::Material::Gravel,1.);
+    Ground.Deposit(Tip,1.,Marker);
+    if(Ground.MaterialBalance()<Mass+.1) return false;
+    Json.Reset();
+    TSharedPtr<FJsonObject> Data;
+    if(!FFileHelper::LoadFileToString(Json,*File) ||
+       !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json),Data) ||
+       !Ground.RestoreTerrain(Data)) return false;
+    const auto After=Sample();
+    double Error=0;
+    for(int32 I=0;I<Before.Num();++I) Error=FMath::Max(Error,FMath::Abs(Before[I]-After[I]));
+    const double Delta=FMath::Abs(Mass-Ground.MaterialBalance());
+    UE_LOG(LogTemp,Display,TEXT("Worked terrain reload: %d samples, max error %.8f m, mass delta %.9f t"),
+        Before.Num(),Error,Delta);
+    return Error<.0001 && Delta<.00001;
+}
+}
 
 void AMudMaterialReview::ReviewWork()
 {
@@ -16,10 +63,11 @@ void AMudMaterialReview::ReviewWork()
     if(Stage>=7)
     {
         const bool Pass=DozerPeak>.15 && LoaderPeak>.2 && ReceivedVolume>LoaderPeak*.98 && TravelLoaded>4 &&
-            GradedVolume>.001 && SoilMassError<.001 && H->Cargo.Volume()<.001 && Terrain->Pours.IsEmpty();
+            GradedVolume>.001 && SoilMassError<.001 && H->Cargo.Volume()<.001 && Terrain->Pours.IsEmpty() &&
+            ReloadWorkSite(*Terrain,Folder,Yard,DumpSite,Terrain->Fords.Last());
         UE_LOG(LogTemp,Display,TEXT("Work review %s peak %.4f scooped %.4f received %.4f hauled %.3f m graded %.5f mass error %.9f"),
             Pass?TEXT("PASS"):TEXT("FAIL"),DozerPeak,LoaderPeak,ReceivedVolume,TravelLoaded,GradedVolume,SoilMassError);
-        FPlatformMisc::RequestExit(false);return;
+        FPlatformMisc::RequestExitWithStatus(false,Pass?0:1);return;
     }
     auto* M=Stage==6?Fleet[3]:(Stage==0||Stage==5)?D:(Stage<=2?L:H);
     const auto Park=[&](AMudMachine* Vehicle,FVector2D XY,double Heading)

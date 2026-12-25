@@ -12,7 +12,8 @@ $editor=Join-Path $EngineRoot 'Engine/Binaries/Win64/UnrealEditor.exe'
 if(-not [IO.Path]::IsPathRooted($Project)){$Project=Join-Path $root $Project}
 $arguments=@(('"{0}"' -f $Project),
     '/Game/Generated/Valley','-game','-NoLiveCoding','-NoTraceServer','-NoSplash','-unattended','-windowed',
-    ('-ResX='+$Width),('-ResY='+$Height),('-abslog="{0}"' -f (Join-Path $Output 'Render.log')))
+    ('-ResX='+$Width),('-ResY='+$Height),('-abslog="{0}"' -f (Join-Path $Output 'Render.log')),
+    ('-UserDir="{0}/User"' -f $Output),'-MudPreset=Quality')
 if ($Lighting) {
     $arguments+=@(('-MudLightingReview="{0}"' -f $Output),('-MudProfileDir="{0}/Isolated"' -f $Output),'-UseFixedTimeStep','-fps=12','-nosound')
 } else { $arguments+=('-MudMaterialReview="{0}"' -f $Output) }
@@ -40,6 +41,7 @@ if($Ground){
 }
 if($Environment){
     $files='yard','depot','forest','cab-a','cab','branches','rock','grass','cut','fallen','creek','approach','shore','dug','filled','river','source','cover','grove-a','grove' | ForEach-Object {"$_.png"}
+    $files+=@('caustics-off.png','caustics.png','caustics-motion.png')
     if(-not (Select-String -Quiet -LiteralPath (Join-Path $Output 'Render.log') -Pattern 'Environment review complete: 1')){throw "Environment review incomplete in $Output/Render.log"}
     if(Select-String -Quiet -LiteralPath (Join-Path $Output 'Render.log') -Pattern 'Failed to compile Material|Default Material will be used|Environment check failed'){throw "Check environment review in $Output/Render.log"}
 }
@@ -76,6 +78,7 @@ if($Work){
     $files=foreach($phase in 'Cut','Scoop','Load','Haul','Tip','Grade','Ford'){
         0..59 | ForEach-Object { '{0}-{1:D3}.png' -f $phase,$_ }
     }
+    $files+='WorkedTerrain.json'
 }
 if($Lighting){
     $log=Join-Path $Output 'Render.log'
@@ -95,6 +98,7 @@ if($Lighting){
             throw "Check drive, camera and earthwork for $machine in $Output/lighting.csv"
         }
         11,19,21,29,40,43,53,59,64,72,78,85,90,102 | ForEach-Object { '{0}-{1:D3}.png' -f $machine,$_ }
+        'day-off','day-on','dim-off','dim-on','cab-off','cab-on','drive-on' | ForEach-Object { "Lamp-$machine-$_.png" }
     }
     $files+=@('lighting.csv','renderer.txt')
 }

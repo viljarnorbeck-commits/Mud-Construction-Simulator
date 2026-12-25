@@ -150,7 +150,10 @@ void AMudOperator::SurveySample(double TileMs)
         Info+=FString::Printf(TEXT("internal=%ux%u\n"),uint32(Raw>>32),uint32(Raw));
         for(const TCHAR* K:{TEXT("r.ScreenPercentage"),TEXT("r.SecondaryScreenPercentage.GameViewport"),TEXT("r.AntiAliasingMethod"),
             TEXT("r.Tonemapper.Sharpen"),TEXT("r.Shadow.Virtual.Enable"),TEXT("r.ShadowQuality"),TEXT("r.SSGI.Quality"),
-            TEXT("r.SSR.Quality"),TEXT("r.ViewDistanceScale"),TEXT("sg.FoliageQuality"),TEXT("sg.TextureQuality"),TEXT("sg.ShadowQuality")})
+            TEXT("r.SSR.Quality"),TEXT("r.ViewDistanceScale"),TEXT("sg.FoliageQuality"),TEXT("sg.TextureQuality"),TEXT("sg.ShadowQuality"),
+            TEXT("r.VolumetricFog"),TEXT("r.VolumetricFog.GridPixelSize"),TEXT("r.VolumetricFog.GridSizeZ"),
+            TEXT("r.Water.SingleLayer.Reflection"),TEXT("r.Water.SingleLayer.SSRTAA"),TEXT("r.BloomQuality"),
+            TEXT("r.Shadow.Virtual.SMRT.RayCountDirectional"),TEXT("r.Shadow.Virtual.SMRT.SamplesPerRayDirectional")})
             Info+=FString::Printf(TEXT("%s=%.3f\n"),K,Setting(K));
         FFileHelper::SaveStringToFile(Info,*(SurveyDir/TEXT("profile.txt")));
     }

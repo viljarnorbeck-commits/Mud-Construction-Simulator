@@ -17,6 +17,12 @@ Alla sju material har 2048 × 2048 texlar. De fyra originalparen ligger kvar of�
 Se [den visuella genomgången](../../docs/VISUAL_UPGRADE.md) för jämförelsebilder och kontroller.
 
 
+### Barrskog
+
+`tools/prepare-surfaces.mjs` skapar barkens två sömlösa 1024 × 1024-kartor från ett eget periodiskt höjdfält. `Bark_Color` lagrar sRGB-färg i RGB och linjär råhet i alfa. `Bark_Normal` använder DirectX-normaler i BC5. Stammens lokala UV följer med vid fällning.
+
+`tools/unreal_materials.py` ritar grenmasken `ConiferSpray` vid importen. Rött är täckning, grönt barrens ljushet och blått ved. Dessa tre kanaler är linjära. Barr och gräs använder Unreals tvåsidiga vegetationsmodell. Den synliga veden blockerar genomlysning i grenmasken. Ingen extern bild har tillkommit.
+
 ### Fordon
 
 `tools/machine-surfaces.mjs` framställer två egna sömlösa datakartor på 2048 × 2048 pixlar vid normal förberedelse. `Machine_Masks` innehåller avlagringsmönster i rött, ytvariation i grönt, nötningsspår i blått och stänk i alfa. Importen använder linjär BC7. `Machine_Normal` använder BC5 med tangentnormaler längs UV-axlarna. Den befintliga lerskanningen ger smutslagret färg och ytterligare relief. Grundfärger för metall och lack anges i linjärt ljus. Maskerna har ingen inbakad belysning.
