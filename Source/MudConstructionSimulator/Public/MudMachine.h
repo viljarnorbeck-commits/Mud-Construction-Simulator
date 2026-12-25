@@ -5,6 +5,9 @@
 #include "Misc/Optional.h"
 #include "Earthwork.h"
 #include "MachineMotion.h"
+#include "RunningGear.h"
+#include "MachineFinish.h"
+#include "DozerRig.h"
 #include "MudMachine.generated.h"
 
 class AMudTerrain;
@@ -12,7 +15,9 @@ class UStaticMeshComponent;
 class UProceduralMeshComponent;
 class UInstancedStaticMeshComponent;
 class UTextRenderComponent;
-
+class UMeshComponent;
+class USpotLightComponent;
+class UBoxComponent;
 enum class EMudMachine : uint8 { Dozer, Excavator, Dumper, Truck, Loader };
 
 struct FMudMachineSound
@@ -44,14 +49,35 @@ public:
     void ToggleUnload();
     void Halt();
     void StopWork();
+    double GetLastWorkVolume() const { return LastWorkVolume; }
+    FString ContactReport() const;
+    void FinishRollover(double Dt,const AMudTerrain& Terrain);
+    double BedAngle() const { return Bed.Angle; }
+    double SideSpeed() const { return Stability.LateralSpeed; }
     double GetArticulation() const { return Articulation; }
+    double BladeYaw = 0;
     double ArticulationLimit() const;
     void RestoreArticulation(double Angle);
     void UpdatePose(const AMudTerrain& Terrain);
+    void DeferTrackVisuals() { bDeferTrackVisuals=true; }
+    void FlushTrackVisuals(const AMudTerrain& Terrain);
     FVector ToolPoint() const;
+    // Swept collision of an airborne material packet against the moving bed.
+    double LoaderRimClearance(const FTransform& Bucket, const FTransform& Arms) const;
+    bool InterceptMaterial(FVector From, FVector& To, FVector& Velocity, Earthwork::Load& Material,
+        bool bReceive = true, double IncomingWet = -1, double Dt = 0);
+    FVector BedLoadPoint() const;
     FTransform CabView() const;
+    USceneComponent* GetDriverSeat() const { return DriverSeat; }
     bool BlocksPedestrian(FVector2D Point, double Height, double Radius) const;
     void UpdateCabInstruments();
+    void SetWorkLights(bool bOn);
+    bool WorkLightsOn() const { return bWorkLightsOn; }
+    void SoilTool(const Earthwork::Load& Load, double Moisture);
+    void AgeFinish(double Dt);
+    void SaveFinish(class FJsonObject& Row) const;
+    static bool ReadFinish(const class FJsonObject& Row, MachineFinish::State& Out);
+    void RestoreFinish(const MachineFinish::State& Saved);
     FString ToolDescription() const;
     bool IsMovingEarth() const { return MaterialMoved > 0.02; }
     FMudMachineSound GetSoundState() const;
@@ -72,6 +98,10 @@ public:
     double Blade = 0;
     FVector2D Position;
     Earthwork::Load Cargo;
+    FVector2D BedImpact = FVector2D(.5,0);
+    double CargoWet = 0;
+    void ReceiveLoad(const Earthwork::Load& Added,double Wetness);
+    void FlushReceivedLoad();
     EMudMachine Kind = EMudMachine::Dozer;
     bool bTool = false;
     bool bGrade = false;
@@ -80,6 +110,36 @@ public:
     int32 RolledSide = 0;
 
 private:
+    friend class AMudOperator;
+    RunningGear::Plane WheelSupport(const AMudTerrain& Ground,FVector2D Center,double Yaw,double Bend,bool Sink) const;
+    FVector PayloadCentre() const;
+    RunningGear::Balance Stability;
+    double RollProgress=0, LastYawRate=0, AxleSink=0, AvailableKN=0, BellyDepth=0;
+    enum class EBlock : uint8 { None, Boundary, Water, Ground, Obstacle };
+    EBlock ContactBlock=EBlock::None;
+    friend class AMudWorldValidation;
+    friend class AMudMaterialReview;
+    friend bool RunLoaderValidation(AMudTerrain&, const TArray<AMudMachine*>&, bool);
+    MachineFinish::State Finish{};
+    struct FFinishPart
+    {
+        UPrimitiveComponent* Mesh;
+        float Exposure;
+    };
+    struct FFinishGroup
+    {
+        TArray<FFinishPart> Parts;
+        FVector Last=FVector(-1.);
+    };
+    FFinishGroup FinishGroups[MachineFinish::Count];
+    double FinishTime=0,FinishDistance=0;
+    void BindFinish();
+    void AddWorkBeam(USceneComponent* Parent, FVector LensCm, FRotator Aim);
+    UPROPERTY() TArray<TObjectPtr<USpotLightComponent>> WorkBeams;
+    UPROPERTY() TArray<TObjectPtr<UMeshComponent>> LampSurfaces;
+    bool bWorkLightsOn = false;
+    void ApplyFinish();
+    void RoadFinish(const AMudTerrain& Terrain,double Dt,double Distance);
     struct FWheelRig
     {
         USceneComponent* Hub;
@@ -88,6 +148,10 @@ private:
         double RadiusM;
         double Angle = 0;
         bool bOnRearFrame = false;
+        double ContactHalfWidthM = 0.28;
+        double InnerTyreOffsetM = 0;
+        TOptional<FVector2D> LastImprint;
+        RunningGear::SoilContact Soil;
     };
 
     struct FTrackRig
@@ -98,6 +162,7 @@ private:
         TArray<FTransform> GrouserTransforms;
         double LateralM = 0;
         double Phase = 0;
+        RunningGear::SoilContact Soil;
     };
 
     struct FHydraulicRig
@@ -110,6 +175,7 @@ private:
         FVector RodPin;
         double LengthCm;
         double DiameterM;
+        TArray<UStaticMeshComponent*> Sleeves;
     };
 
     USceneComponent* Pivot(USceneComponent* Parent, FVector Offset);
@@ -117,7 +183,11 @@ private:
         FVector PositionCm, FVector SizeM, FRotator Rotation = FRotator::ZeroRotator);
     UInstancedStaticMeshComponent* RepeatedBoxes(const TCHAR* Paint, USceneComponent* Parent,
         const TArray<FTransform>& Transforms);
-    UProceduralMeshComponent* BuildHeap(USceneComponent* Parent, FVector PositionCm, FVector SizeM);
+    void BuildCargoSurface(USceneComponent* Parent);
+    void UpdateLoadSurface(double Fraction);
+    double BedHeightAt(FVector Local) const;
+    void UpdateCargoGrains(const UMeshComponent& Surface, double Fraction, const TArray<FVector>& Top,
+        const TArray<double>& Thickness, int32 Columns, int32 Rows);
     void UpdateBladeHeap(const AMudTerrain& Terrain, double Fraction);
     void BuildBucket();
     void BuildLoaderBucket(double HalfWidth);
@@ -137,12 +207,14 @@ private:
     void BuildTyreShell(USceneComponent* Hub, double WidthScale);
     void BuildWheelRim(USceneComponent* Hub, double Side, double WidthScale, const TCHAR* Paint);
     void BuildBucketEdge(double HalfToothSpan, FVector Lip);
-    void UpdateTrack(FTrackRig& Track);
+    void UpdateTrack(FTrackRig& Track, const AMudTerrain* Terrain = nullptr);
     void AnimateRunningGear(double Distance, double YawRadians, double FrontSteering, double RearDistance = 0, double RearYaw = 0);
     double HingeOffsetCm() const;
     FVector2D RearFramePoint(FVector2D Center, double FrontHeading, double RearAngle, double RearOffsetM) const;
     void AddHydraulic(USceneComponent* Base, FVector BasePin, USceneComponent* End, FVector RodPin,
-        double LengthCm, double DiameterM);
+        double LengthCm, double DiameterM, int32 Stages=1, EAxis::Type PinAxis=EAxis::Y);
+    void BuildMachineDetails(const TCHAR* Paint);
+    void BuildCabDetails(USceneComponent* Cab,FVector Size,double Rake);
     void UpdateBucketLinkage();
     void UpdateLoaderLinkage();
     FVector BladePosition(double Lift) const;
@@ -151,10 +223,11 @@ private:
     double FindDigAngle(const AMudTerrain& Terrain, double TargetHeight) const;
     static const FVector BoomMount, StickMount, BucketMount, StickRamPin, BucketRamBase;
     static const FVector DozerPushPivot, DozerBladePin;
-    static constexpr double DozerPushLength = 388;
-    static constexpr double DozerPushHalfWidth = 156;
-    static constexpr int32 BladeHeapColumns = 15;
-    static constexpr int32 BladeHeapRows = 11;
+    static constexpr double DozerPushLength = DozerRig::PushLength;
+    static constexpr double DozerPushHalfWidth = DozerRig::PushHalfWidth;
+    static constexpr int32 BladeHeapColumns = 33;
+    static constexpr int32 BladeHeapRows = 21;
+    static constexpr int32 BladeClodCount = 10;
     static constexpr double TruckFrontAxleCm = 260;
     static constexpr double TruckFirstRearAxleCm = -155;
     static constexpr double TruckSecondRearAxleCm = -292;
@@ -181,29 +254,39 @@ private:
     UPROPERTY() TObjectPtr<UStaticMeshComponent> BucketLink;
     UPROPERTY() TObjectPtr<USceneComponent> LoaderRocker;
     UPROPERTY() TObjectPtr<USceneComponent> DozerPushArms;
+    UPROPERTY() TObjectPtr<USceneComponent> DozerYawCarrier;
     UPROPERTY() TObjectPtr<USceneComponent> TipBed;
     UPROPERTY() TObjectPtr<USceneComponent> TruckTailgate;
     UPROPERTY() TObjectPtr<USceneComponent> RearFrame;
+    UPROPERTY() TObjectPtr<UBoxComponent> EnvironmentCollider;
     UPROPERTY() TObjectPtr<UProceduralMeshComponent> Payload;
     UPROPERTY() TObjectPtr<USceneComponent> CabEye;
+    USceneComponent* DriverSeat = nullptr;
     UPROPERTY() TObjectPtr<USceneComponent> CabWheel;
     UPROPERTY() TObjectPtr<USceneComponent> CabLeverA;
     UPROPERTY() TObjectPtr<USceneComponent> CabLeverB;
     UPROPERTY() TObjectPtr<UTextRenderComponent> CabDisplay;
     FString CabReadout;
     TArray<FWheelRig> Wheels;
+    bool bDeferTrackVisuals=false;
     TArray<FTrackRig> Tracks;
     TArray<FHydraulicRig> Hydraulics;
     Earthwork::Material CargoVisual = Earthwork::Material::Soil;
+    double RenderedPitch = BIG_NUMBER, RenderedWet = -1;
+    FTransform RenderedBladePose;
+    UInstancedStaticMeshComponent* CargoGrains[Earthwork::MaterialCount]{};
+    Earthwork::Load RenderedCargo;
     double DriveCommand = 0;
     double SteeringCommand = 0;
     double Articulation = 0;
     MachineMotion::TipControl Bed;
     double BladeLift = 0.67;
     TOptional<double> BladeDatum;
-    TArray<FVector> BladeHeapShape;
+    UInstancedStaticMeshComponent* BladeClods = nullptr;
     TOptional<FVector> BladeHeapAnchor;
-    double BladeHeapHeading = 0;
+    bool bReceivedLoad = false;
+    TOptional<FTransform> PreviousBedFrame;
+    TWeakObjectPtr<AMudTerrain> MaterialTerrain;
     double BladeHeapFraction = 0;
     double BladeFlowTravel = 0;
     double RenderedBladeTravel = 0;
@@ -213,6 +296,11 @@ private:
     double ValveTilt = 0;
     double ValveSwing = 0;
     double MaterialMoved = 0;
+    double LastWorkVolume = 0;
+    double DraftForceKN = 0;
+    DozerRig::BladeContact BladeContact;
+    TOptional<FTransform> LastBladePose;
+    TOptional<FVector> LastToolContact;
     float SoundTravel = 0;
     float SoundHydraulic = 0;
     float SoundSteering = 0;
@@ -224,6 +312,8 @@ private:
     Earthwork::Material SoundMaterial = Earthwork::Material::Soil;
     double TrackTravel = 0;
     double TrackScrub = 0;
+    bool bBogged = false;
+    RunningGear::SoilDrivetrain Drivetrain;
     enum class EDigPhase : uint8 { Idle, Approach, Scoop, Lift };
     EDigPhase DigPhase = EDigPhase::Idle;
     double DigTime = 0;
@@ -235,5 +325,5 @@ private:
     double BladeClearance(const AMudTerrain& Terrain, double Lift) const;
     double SampleBladeDatum(const AMudTerrain& Terrain) const;
     double OffRoadRadius() const;
-    double EmptyBucket(double Amount, AMudTerrain& Terrain, const TArray<AMudMachine*>& Fleet);
+    double EmptyBucket(double Amount, AMudTerrain& Terrain, FVector OutletVelocity);
 };

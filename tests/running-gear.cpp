@@ -11,6 +11,31 @@ static void Near(double Actual, double Expected, double Tolerance = 1e-9)
 
 int main()
 {
+    SupportFit Fit;
+    for(double X:{-2.92,-1.55,2.60})for(double Y:{-.965,.965})
+        Fit.Add(X,Y,7.+.12*X-.18*Y);
+    const auto Plane=Fit.Solve();
+    Near(Plane.Height,7.); Near(Plane.Pitch,.12); Near(Plane.Crossfall,-.18);
+    Balance Skid,Low,High;
+    int Tipped=0;
+    for(int I=0;I<60;++I)
+    {
+        assert(!Skid.Advance(.42,.18,0,1.3,0,1.2,1./60.));
+        assert(!Low.Advance(.55,.95,0,1.4,0,1.2,1./60.));
+        Tipped=High.Advance(.55,.95,0,2.6,-.05,1.2,1./60.);
+        if(I==0)assert(!Tipped);
+    }
+    assert(Tipped==-1 && Skid.LateralSpeed<-.1 && Low.LateralSpeed==0);
+    for(int I=0;I<60;++I)Skid.Advance(0,.8,0,1.3,0,1.2,1./60.);
+    Near(Skid.LateralSpeed,0.);
+    SoilDrivetrain EmptyBrakes,FullBrakes;
+    const auto BrakeStep=[](SoilDrivetrain& Gear,double Ratio)
+    {return Gear.Advance(4,0,10,1,0,.65,Ratio,0,false,true,1./60.);};
+    assert(BrakeStep(FullBrakes,.4)>BrakeStep(EmptyBrakes,1.));
+    assert(FullBrakes.WheelSpeed>0);
+    SoilDrivetrain LowReverse;double Speed=0,Travel=0;
+    for(int I=0;I<600;++I){Speed=LowReverse.Advance(Speed,-.7,2.35,.8,0,.5,1,-.18,true,false,1./60);Travel+=Speed/60;}
+    assert(Travel<-3); // Reverse uphill with the same engine/traction caps, in low range.
     constexpr double Radius = 0.65;
     Near(RollDegrees(2 * Pi * Radius, Radius), -360);
     Near(RollDegrees(-2 * Pi * Radius, Radius), 360);
@@ -73,8 +98,17 @@ int main()
     const auto StraightPress = PressGround(0, 1, 1, 0.25, 0, true);
     Near(ContactSink(1, 0.1, 1, false), 0);
     Near(ContactSink(0, 1.0, 1, false), 0);
+    Near(ContactSink(1, 0.1, 1, false, 1), 0);
     assert(ContactSink(1, 1.0, 1, false) > ContactSink(1, 1.0, 0, false) * 2);
     assert(ContactSink(1, 0.95, 1, true) < ContactSink(1, 0.95, 1, false));
+    const double FreshMud = ContactSink(1, 0.95, 0, false);
+    const double ChurnedMud = ContactSink(1, 0.95, 0, false, 0.85);
+    assert(ChurnedMud > FreshMud * 2);
+    Near(MudMobility(0, 0.85, 1, false, false), 1);
+    assert(MudMobility(FreshMud, 0.25, 0, false, false) > 0.40);
+    Near(MudMobility(ChurnedMud, 0.12, 0, false, false), 0);
+    assert(MudMobility(0.31, 0.18, 0, false, true) > MudMobility(0.31, 0.18, 0, false, false));
+    assert(MudMobility(ContactSink(1, 0.95, 1, true, 0.85), 0.48, 1, true, false) > 0.30);
     assert(PressGround(0, 1, 1, 0.95, 0.6, false, 1.5).Depth > PressGround(0, 1, 1, 0.95, 0, false).Depth * 2);
     const auto TurningPress = PressGround(0, 1, 1, 0.25, 1, true);
     const auto MudPress = PressGround(0, 1, 1, 0.95, 1, true);

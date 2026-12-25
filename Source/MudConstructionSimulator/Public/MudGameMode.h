@@ -6,6 +6,7 @@
 #include "Misc/Optional.h"
 #include "MachineMotion.h"
 #include "WorkerGait.h"
+#include "MudCampaign.h"
 #include "MudGameMode.generated.h"
 
 class AMudTerrain;
@@ -13,7 +14,7 @@ class AMudMachine;
 class UMudAudio;
 class UCameraComponent;
 class USkeletalMeshComponent;
-
+class UPoseableMeshComponent;
 UCLASS()
 class AMudGameMode : public AGameModeBase
 {
@@ -29,6 +30,7 @@ class AMudOperator : public APawn
 public:
     AMudOperator();
     void BeginPlay() override;
+    void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
     void Tick(float DeltaSeconds) override;
     void SetupPlayerInputComponent(UInputComponent* Input) override;
     AMudTerrain* GetTerrain() const { return Terrain; }
@@ -39,13 +41,44 @@ public:
     FString SurveyText() const;
     FString StatusText() const;
     bool IsCabView() const { return bCab; }
+    bool IsPauseMenuOpen() const { return bPauseMenuOpen; }
+    bool IsCampaignMenuOpen() const { return CampaignMenu.IsValid(); }
+    bool HasCampaign() const { return bCampaign; }
+    bool CampaignNeedsRepair(int32 I) const { return I>=0 && I<Campaign.Chapter && I<FMudCampaign::Final && !Campaign.Reports[I].Ready; }
+    int32 CampaignChapter() const { return Campaign.Chapter; }
+    int32 CampaignTracked() const { return Campaign.Tracked; }
+    bool CampaignMarkers() const { return Campaign.Markers; }
+    FString CampaignHint(int32 Index) const;
+    FString CampaignReading(int32 Index) const;
+    FString CampaignRequirements(int32 Index) const;
+    FVector2D CampaignTarget(int32 Index) const;
+    void TrackMission(int32 Index);
+    void ToggleCampaignMarkers() { if (bCampaign) Campaign.Markers=!Campaign.Markers; }
+    void NewCampaign();
+    static FBox2D PauseButtonBounds(FVector2D ScreenSize, int32 Button);
     float FrameSeconds = 0;
     bool bShowMap = false;
+    bool bContactDebug = false;
+    void ToggleContactDebug() { bContactDebug=!bContactDebug; }
     bool bShowHelp = true;
-
 private:
+    friend class AMudHUD;
+    bool bCampaign=false;
+    FMudCampaign Campaign;
+    TSharedPtr<class SWidget> CampaignMenu;
+    void ToggleCampaignMenu();
+    void CloseCampaignMenu();
+    void UpdateCampaign(double Dt);
+    void EnableDelivery();
+    bool VerifyCampaign();
+    void BeginJournalValidation();
+#if WITH_EDITOR
+    int32 TourStage=INDEX_NONE, TourFrame=0, TourRoute=0, TourLastShot=INDEX_NONE;
+    void CampaignTourInput();
+#endif
     UPROPERTY() TObjectPtr<UCameraComponent> Camera;
     UPROPERTY() TObjectPtr<USkeletalMeshComponent> FootAvatar;
+    UPoseableMeshComponent* DriverAvatar = nullptr;
     UPROPERTY() TObjectPtr<UMudAudio> Audio;
     UPROPERTY() TObjectPtr<AMudTerrain> Terrain;
     UPROPERTY() TArray<AMudMachine*> Fleet;
@@ -73,6 +106,16 @@ private:
     double CabPitch = -15;
     FIntPoint WindowedSize = FIntPoint::ZeroValue;
     double Distance = 12;
+    double CameraRise = 0;
+    bool bCameraCut = true;
+    void ResetMachineView();
+    void ResetCabView();
+    static constexpr int32 LightingPassFrames=104;
+    FString LightingFolder;
+    int32 LightingFrame = 0;
+    bool bReviewDigStarted = false;
+    void ReviewLighting();
+    void CaptureLighting();
     double Throttle = 0;
     double Steering = 0;
     double HydraulicA = 0;
@@ -96,11 +139,30 @@ private:
     double MessageTime = 0;
     FString Message;
     bool bInitializeFailed = false;
+    bool bProtectSave = false;
+    double NextAutosave = 0;
+    void BeginSurvey();
+    void SurveyInput();
+    void SurveySample(double TileMs);
+    TSharedPtr<class FValleyViewProbe,ESPMode::ThreadSafe> SurveyView;
+    FString SurveyDir, SurveyCsv;
+    double SurveyRam=0., SurveyNextMemory=0.;
+    TArray<FString> SurveyViews;
+    double SurveyLast=0, SurveyStart=0, SurveySeconds=0;
+    int32 SurveyStage=-1, SurveyFrame=0, SurveyPasses=1;
+    bool bSurveyAtlas=false, bSurveyRestored=false;
     double BenchmarkStart = 0;
     double BenchmarkLast = 0;
     TArray<double> BenchmarkFrames;
-
-    void Step(double Dt, const FVector2D& Hydraulics, const MachineMotion::HydraulicInput& Mouse);
+    TArray<double> BenchmarkSoilTimes;
+    TArray<int32> BenchmarkActiveCells;
+    bool bPauseMenuOpen = false;
+    void TogglePauseMenu();
+    void ClosePauseMenu();
+    void ClickPauseMenu();
+    MachineMotion::StepClock Clock;
+    void Step(double Dt, const MachineMotion::Controls& Controls);
+    bool VerifyMachineDynamics();
     void UpdateCamera(float Dt = 0);
     void InitializeFootAvatar();
     void ResetFootMotion(double Facing);
@@ -129,6 +191,7 @@ private:
     void EnterExit();
     void SwapVehicle();
     void SwitchCamera();
+    void ToggleWorkLights();
     void SwitchMap();
     void SwitchHelp();
     void PadHydraulicsOn() { bPadHydraulics = true; }
@@ -151,12 +214,17 @@ private:
     void Service();
     void Save();
     void Load();
+    bool VerifyBuiltCrossing();
+    bool WriteProgress() const;
+    bool RestoreProgress();
     void PerformanceMode();
     void QualityMode();
-    void ApplyQualityMode(bool bUseDesktop);
+    void BalancedMode();
+    void ApplyGraphicsPreset(int32 Level);
     void ToggleFullscreen();
     void Quit();
     void Notify(const FString& Text);
+    void UpdateDriverAvatar(const AMudMachine* Machine);
 };
 UCLASS()
 class AMudHUD : public AHUD
@@ -164,4 +232,5 @@ class AMudHUD : public AHUD
     GENERATED_BODY()
 public:
     void DrawHUD() override;
+    void DrawCampaign(const AMudOperator& Player);
 };
