@@ -93,20 +93,23 @@ struct Layer
     double Packing = 0;
     bool Loose = true; // Excavated/deposited rock is rubble; original bedrock is not.
     double BulkFactor() const { return 1.0 - Properties(Type).MaxCompression * Packing; }
-    double Height() const { return Volume * BulkFactor(); }
+    double Height(double Area = 1.) const { return Volume * BulkFactor() / Area; }
+    bool IsFixed() const { return Type == Material::Rock && !Loose; }
 };
 
-// Each height sample represents a one-square-metre column.
+// Reference volumes in m³, heights in metres. Only the physical grid sets
+// the area. Render/contact refinement does not subdivide the mass ledger.
 struct Column
 {
     double Bedrock = 0;
     std::vector<Layer> Layers;
+    double Area = 1.;
 
     double Height() const
     {
         double Height = Bedrock;
         for (const Layer& Entry : Layers)
-            Height += Entry.Height();
+            Height += Entry.Height(Area);
         return Height;
     }
 
@@ -139,14 +142,15 @@ struct Column
     }
 
     // The tool plane is geometric; capacity and transported material use reference loose volume.
-    Load CutToHeight(double Floor, double ReferenceLimit)
+    Load CutToHeight(double Floor, double ReferenceLimit, bool LooseOnly = false)
     {
         double RemainingDepth = std::max(0.0, Height() - Floor);
         double Amount = 0;
         for (auto It = Layers.rbegin(); It != Layers.rend() && RemainingDepth > 0; ++It)
         {
-            const double Depth = std::min(RemainingDepth, It->Height());
-            Amount += Depth / It->BulkFactor();
+            if (LooseOnly && It->IsFixed()) break;
+            const double Depth = std::min(RemainingDepth, It->Height(Area));
+            Amount += Depth == It->Height(Area) ? It->Volume : Depth * Area / It->BulkFactor();
             RemainingDepth -= Depth;
         }
         return Cut(std::min(Amount, std::max(0.0, ReferenceLimit)));
@@ -171,13 +175,18 @@ struct Column
 
     double Compact(double Pressure, double Moisture)
     {
+        if (Pressure <= 0.) return 0.;
         const double Before = Height();
-        double Depth = 0;
+        // Follow the same grains on repeated passes. Bound the active mass
+        // by a 1.5 m loose lift but attenuate stress in *occupied* metres.
+        // This avoids splitting off a new sliver on every compression.
+        double Depth = 0, Remaining = 1.5 * Area;
         size_t I = Layers.size();
-        while (I > 0 && Depth < 1.5)
+        while (I > 0 && Remaining > Epsilon)
         {
             --I;
-            const double ActiveVolume = std::min(Layers[I].Volume, 1.5 - Depth);
+            if (Layers[I].IsFixed()) break;
+            const double ActiveVolume = std::min(Layers[I].Volume, Remaining);
             size_t ActiveIndex = I;
             if (Layers[I].Volume > ActiveVolume + Epsilon)
             {
@@ -188,12 +197,13 @@ struct Column
                 ActiveIndex = I + 1;
             }
             auto& Active = Layers[ActiveIndex];
-            if(Active.Type==Material::Rock&&!Active.Loose){Depth+=ActiveVolume;continue;}
-            const double Attenuation = ActiveVolume > Epsilon ?
-                (std::exp(-Depth * 2.0) - std::exp(-(Depth + ActiveVolume) * 2.0)) / (2.0 * ActiveVolume) : 0;
+            const double Thickness = Active.Height(Area);
+            const double Attenuation = Thickness > Epsilon ?
+                std::exp(-2.*Depth) * -std::expm1(-2.*Thickness) / (2.*Thickness) : std::exp(-2.*Depth);
             Active.Packing += (1.0 - Active.Packing) * (1.0 - std::exp(-std::max(0.0, Pressure) *
                 (1.0 - 0.65 * std::clamp(Moisture, 0.0, 1.0)) * Attenuation));
-            Depth += ActiveVolume;
+            Depth += Active.Height(Area);
+            Remaining -= ActiveVolume;
         }
         return Before - Height();
     }
@@ -225,8 +235,23 @@ public:
     double Step(double Dt, size_t Budget, CellAt&& At, MoistureAt&& Moisture, Changed&& Update,
                 const float* SettledBed = nullptr)
     {
-        if(Dt<=0)return 0;
+        return StepSparse(Dt,Budget,At,Moisture,Update,
+            [&](int Cell){return At(Cell).Height();},
+            [&](int Cell){
+                const auto& Layers=At(Cell).Layers;
+                return Layers.empty()?Layer{Material::Rock,0.,0.,false}:Layers.back();
+            },SettledBed,Size>0?At(0).Area:1.);
+    }
+
+    // Reading a neighbouring height or its exposed layer must not materialise
+    // an edit in a sparse world. Only transfers request writable columns.
+    template<class CellAt, class MoistureAt, class Changed, class HeightAt, class LayerAt>
+    double StepSparse(double Dt, size_t Budget, CellAt&& At, MoistureAt&& Moisture, Changed&& Update,
+                      HeightAt&& Height, LayerAt&& Top, const float* SettledBed, double Area)
+    {
+        if(Dt<=0 || Area<=0)return 0;
         Clock+=Dt;
+        const double Spacing=std::sqrt(Area);
         const size_t Visits = std::min(Budget, Queue.size());
         double MovedMass = 0;
         for (size_t Visit = 0; Visit < Visits; ++Visit)
@@ -235,39 +260,52 @@ public:
             Queue.pop_front(); Pending.erase(From);
             const int X = From % Size, Y = From / Size;
             const double Elapsed=std::clamp(Clock-LastVisit[From],Dt,std::max(Dt,.15));LastVisit[From]=Clock;
-            if(At(From).Layers.empty() || (At(From).Surface()==Material::Rock&&!At(From).Layers.back().Loose)) {
+            const Layer Source=Top(From);
+            if(Source.Volume<=0. || Source.IsFixed()) {
                 LastVisit.erase(From);continue;
             }
-            const auto Type=At(From).Surface();const auto P=Properties(Type);
-            const double Wet=std::clamp(Moisture(From),0.,1.),Packing=At(From).Layers.back().Packing;
+            const auto Type=Source.Type;const auto P=Properties(Type);
+            const double Wet=std::clamp(Moisture(From),0.,1.),Packing=Source.Packing;
             const double Angle=(P.DryRepose+(P.WetRepose-P.DryRepose)*Wet+Packing*4)*.017453292519943295;
             const double Cohesion=P.Cohesion*(1+.6*Packing)*(1-.8*Wet),Grade=std::tan(Angle);
             struct Exit { int To; double Limit,Excess; };
             std::array<Exit,8> Exits{};int Count=0;double Weight=0,Maximum=0;
+            const double Head=Height(From);
             for(int DY=-1;DY<=1;++DY)for(int DX=-1;DX<=1;++DX) {
                 if((!DX&&!DY)||X+DX<0||X+DX>=Size||Y+DY<0||Y+DY>=Size)continue;
                 const int To=From+DY*Size+DX;
-                double Limit=Grade*(DX&&DY?1.4142135623730951:1.)+Cohesion;
+                double Limit=Grade*Spacing*(DX&&DY?1.4142135623730951:1.)+Cohesion;
+                const double Toe=Height(To);
                 // The in-situ bank was supporting its original relief before
                 // this contact. Only a cut below its toe or fresh overburden
                 // can destabilise it. Loose stockpiles are excluded from Bed.
                 if(SettledBed)
-                    Limit=std::max(Limit,double(SettledBed[From])-std::max(double(SettledBed[To]),At(To).Height()));
-                const double Excess=At(From).Height()-At(To).Height()-Limit;
+                    Limit=std::max(Limit,double(SettledBed[From])-std::max(double(SettledBed[To]),Toe));
+                const double Excess=Head-Toe-Limit;
                 if(Excess>.004){Exits[Count++]={To,Limit,Excess};Weight+=Excess;Maximum=std::max(Maximum,Excess);}
             }
             const double Mobility=Type==Material::Sand?1.25:Type==Material::Clay?.25+1.15*Wet:Type==Material::Rock?.45:.9;
-            const double Available=std::min(At(From).Layers.back().Volume,Elapsed*8*Mobility*std::sqrt(Maximum));
+            const double Available=std::min(Source.Volume,Area*Elapsed*8*Mobility*std::sqrt(Maximum)*(1.-.6*Packing));
+            double Remaining=Source.Volume;
+            double Moved=0.;
             for(int I=0;I<Count;++I) {
                 const auto E=Exits[(I+Visit)%Count];
-                if(At(From).Layers.empty()||At(From).Surface()!=Type)break;
-                const double Excess=At(From).Height()-At(E.To).Height()-E.Limit;
-                const double Bulk=At(From).Layers.back().BulkFactor();
-                const double Transfer=std::min({Available*E.Excess/Weight,std::max(0.,Excess)*.48/(Bulk+1),At(From).Layers.back().Volume});
-                if(Transfer<Epsilon)continue;
-                const Load Flow=At(From).Cut(Transfer);At(E.To).Fill(Flow);MovedMass+=Flow.Mass();
-                Update(From);Update(E.To);WakeArea(From);WakeArea(E.To);
+                if(Remaining<=0.)break;
+                const double Bulk=Source.BulkFactor();
+                const double Excess=E.Excess-Moved*Bulk/Area;
+                const double Limit=std::max(0.,Excess)*Area*.48/(Bulk+1);
+                double Transfer=std::min({Available*E.Excess/Weight,Limit,Remaining});
+                if(Transfer<=0.)continue;
+                // A fractional top grain must not shield a much larger loose
+                // layer. Finish the grain rather than discarding it or leaving
+                // a permanent epsilon-sized lid over the pile.
+                if(Remaining-Transfer<Epsilon && Remaining<=Limit)Transfer=Remaining;
+                const Load Flow=At(From).Cut(Transfer);
+                At(E.To).Fill(Flow);MovedMass+=Flow.Mass();
+                Remaining-=Transfer;Moved+=Transfer;
+                Update(E.To);WakeArea(E.To);
             }
+            if(Moved>0.){Update(From);WakeArea(From);}
             if(!Pending.count(From))LastVisit.erase(From);
         }
         return MovedMass;

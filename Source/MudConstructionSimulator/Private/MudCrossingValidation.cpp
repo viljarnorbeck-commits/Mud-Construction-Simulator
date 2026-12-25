@@ -140,7 +140,16 @@ bool AMudOperator::VerifyBuiltCrossing()
     UE_LOG(LogTemp,Display,TEXT("Crossing hauled %.3f m tipped %.4f m3 graded %.4f m3 bed %.3f -> %.3f mass error %.9f t"),
         Haul,Tipped,Graded,OldBed,Built,Error);
     Truck->SetWorkLights(true);
+    // Leave the parked hauler mid-lift. It must not snap back to zero on load.
+    auto* Hauler=Fleet[2];
+    Hauler->Bed={17.,21.,true};
+    Hauler->UpdatePose(*Terrain);
+    Dozer->BladeContact.Compressed=.07;
+    Dozer->BladeLift=.51;
+    Dozer->BladeDatum=Built;
     if(!WriteProgress()) return false;
+    Hauler->Bed={};
+    Dozer->StopWork();
     // Invalidate both vehicle and road so a no-op restore cannot pass.
     Truck->Cargo={};
     Truck->Position=At(-55);
@@ -149,6 +158,9 @@ bool AMudOperator::VerifyBuiltCrossing()
     if(!Terrain->RestoreTerrain(Original) || !RestoreProgress()) return false;
     const double RestoreError=FMath::Abs(Balance()-Initial);
     const bool Restored=Active==3 && Truck->WorkLightsOn() && Truck->Position.Equals(Start,.001) &&
+        Hauler->Bed.Manual && Hauler->Bed.ManualTarget==21. && Hauler->BedAngle()==17. &&
+        FMath::IsNearlyEqual(Dozer->BladeContact.Compressed,.07) && FMath::IsNearlyEqual(Dozer->BladeLift,.51) &&
+        FMath::IsNearlyEqual(Dozer->BladeDatum.Get(-1.),Built) &&
         FMath::Abs(Terrain->MeshHeight(Ford)-Built)<.001 && RestoreError<.001;
     const double After=Traverse();
     const double FinalError=FMath::Abs(Balance()-Initial);

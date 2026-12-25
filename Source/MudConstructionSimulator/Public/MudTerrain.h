@@ -72,6 +72,7 @@ public:
     double Grip(FVector2D XY) const;
     double ContactSink(FVector2D XY, bool bTracked, double LoadFraction) const;
     Earthwork::Material Surface(FVector2D XY) const;
+    Earthwork::Layer SurfaceLayer(FVector2D XY) const;
     Earthwork::Load Excavate(FVector2D XY, double Radius, double Amount, double ToolHeight);
     Earthwork::Load CutPass(FVector2D XY, FVector2D Across, FVector2D Reach, double Amount, double ToolHeight,
         FVector2D Slopes = FVector2D::ZeroVector, bool bBladePass = false);
@@ -79,7 +80,8 @@ public:
     Earthwork::Load SweepCut(FVector From, FVector To, FVector2D Across, FVector2D Reach, double Amount,
         FVector2D Slopes = FVector2D::ZeroVector);
     void Deposit(FVector2D XY, double Radius, const Earthwork::Load& Load);
-    void Pour(FVector Origin, FVector Direction, double Radius, const Earthwork::Load& Load, double Moisture = -1, double FlowVariation = 0);
+    void Pour(FVector Origin, FVector Direction, double Radius, const Earthwork::Load& Load, double Moisture = -1,
+        double FlowVariation = 0, FVector OutletVelocity = FVector::ZeroVector);
     void ContactSpray(FVector2D XY, FVector2D Direction, double Speed, double Slip, double Dose);
     void AdvancePours(double Dt);
     void RegisterMaterialReceiver(AMudMachine& Machine);
@@ -87,6 +89,9 @@ public:
     int32 ActiveSoilCells() const { return static_cast<int32>(SoilFlow.ActiveCells()); }
     double SoilStepMilliseconds = 0;
     double MaterialBalance() const;
+    // Signed reference m³ relative to the original ground, including airborne
+    // material. Add each machine's cargo once to audit the full ledger.
+    Earthwork::Load MaterialDeltas() const;
     double MaterialVolumeBalance() const;
     bool ValidateSurfaceRendering(FVector2D Focus);
     bool ValidateCollisionQueries(FVector2D Focus);
@@ -126,6 +131,7 @@ public:
 
 private:
     friend class AMudWorldValidation;
+    friend class AMudOperator;
     friend class AMudMaterialReview;
     // Keep quarter-metre detail, but bound each local mesh/collision upload to
     // 32 m instead of rebuilding attributes for an entire 64 m square.
@@ -303,7 +309,7 @@ private:
     int32 TileIndex(int32 X, int32 Y) const;
     Earthwork::Column OriginalColumn(int32 Cell) const;
     Earthwork::Column& Edit(int32 Cell);
-    void UpdateCell(int32 Cell, double WorkDelta = 0);
+    void UpdateCell(int32 Cell, double WorkDelta = 0, bool bWake = true);
     void DirtyCell(int32 Cell);
     TArray<int32> Cells(FVector2D XY, double Radius) const;
     TArray<TPair<int32, double>> ToolFootprint(FVector2D XY, FVector2D Across, FVector2D Reach, bool bBladePass) const;

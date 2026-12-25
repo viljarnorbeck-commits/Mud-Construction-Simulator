@@ -11,6 +11,25 @@ static void Near(double Actual, double Expected)
 
 int main()
 {
+    StepClock Clock;
+    Controls Short{};
+    Short.Direct.Tilt=.8;
+    Short.Brake=true;
+    int Steps=0;
+    auto Sample=[&](double Dt,const Controls& Input)
+    {
+        Near(Dt,1./60.);
+        Near(Input.Direct.Tilt,Steps==0?.4:0.);
+        assert(Input.Brake==(Steps==0));
+        ++Steps;
+    };
+    Clock.Advance(1./120.,Short,Sample);
+    assert(!Steps);
+    Clock.Advance(1./120.,{},Sample);
+    Clock.Advance(.1,{},Sample);
+    assert(Steps==7);
+    Clock.Advance(5.,{},Sample);
+    assert(Steps==22);
     HydraulicInput Left;
     AccumulateMouseDrag(Left, true, false, MouseTool::Excavator, 0.6, -0.4);
     Near(Left.Boom, -0.4);

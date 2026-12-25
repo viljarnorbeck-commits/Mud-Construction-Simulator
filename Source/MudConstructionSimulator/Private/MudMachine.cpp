@@ -1,5 +1,6 @@
 #include "MudMachine.h"
 #include "LoaderRig.h"
+#include "MaterialTransfer.h"
 #include "MudLiner.h"
 
 #include "Components/InstancedStaticMeshComponent.h"
@@ -626,7 +627,7 @@ void AMudMachine::Initialize(EMudMachine Type, FVector2D Location, AMudTerrain& 
                 {DumperHingeCm-76,Side*35,82},91,.15,1,EAxis::Z);
         }
         BuildHaulerBody(Paint);
-        Tool = Pivot(TipBed, {-59, 0, 30});
+        Tool = Pivot(TipBed, {-12, 0, 10});
         BuildCargoSurface(TipBed);
     }
     BuildMachineDetails(Paint);
@@ -760,11 +761,59 @@ FVector2D AMudMachine::RearFramePoint(FVector2D Center, double FrontHeading, dou
     return Center + Front * JointOffset + Rear * (RearOffsetM - JointOffset);
 }
 
+RunningGear::Plane AMudMachine::WheelSupport(const AMudTerrain& Ground,FVector2D Center,double Yaw,double Bend,bool Sink) const
+{
+    const FVector2D F=Horizontal(FRotator(0,Yaw,0).Vector()), R(-F.Y,F.X);
+    RunningGear::SupportFit Fit;
+    for(const auto& Wheel:Wheels)
+    {
+        const double X=(Wheel.Knuckle?Wheel.Knuckle:Wheel.Hub)->GetRelativeLocation().X*.01;
+        const FVector2D Axis=Wheel.bOnRearFrame?RearFramePoint(Center,Yaw,Bend,X):Center+X*F;
+        const FVector2D Side=Wheel.bOnRearFrame?Horizontal(FRotator(0,Yaw+Bend+90,0).Vector()):R;
+        const FVector2D Patch=Axis+Side*Wheel.LateralM;
+        const FVector2D HalfDual=Side*(.5*Wheel.InnerTyreOffsetM);
+        const double Surface=Wheel.InnerTyreOffsetM!=0?
+            .5*(Ground.Height(Patch+HalfDual)+Ground.Height(Patch-HalfDual)):Ground.Height(Patch);
+        const double Deflection=!Sink?0:Wheel.Soil.Initialized?Wheel.Soil.Sink:
+            Ground.ContactSink(Patch,false,Cargo.Volume()/Capacity());
+        Fit.Add(FVector2D::DotProduct(Patch-Center,F),FVector2D::DotProduct(Patch-Center,R),Surface-Deflection);
+    }
+    return Fit.Solve();
+}
+
+FVector AMudMachine::PayloadCentre() const
+{
+    // Chassis coordinates, metres. Heap spread limits off-centre leverage.
+    if(Kind==EMudMachine::Dozer || Cargo.Volume()<=Epsilon)return FVector::ZeroVector;
+    FVector Center;
+    if(TipBed)
+    {
+        const double Fraction=FMath::Clamp(Cargo.Volume()/Capacity(),0.,1.);
+        const double Flow=FMath::SmoothStep(5.,27.,Bed.Angle);
+        const double Reach=FMath::Lerp(FMath::Lerp(BedImpact.X,.5,Fraction),.25,Flow);
+        Center=TipBed->GetComponentTransform().TransformPosition(FVector(
+            (Kind==EMudMachine::Truck?484.:365.)*Reach,110.*BedImpact.Y*(1.-Fraction)*(1.-Flow),18.+54.*Fraction));
+    }
+    else Center=Tool->GetComponentTransform().TransformPosition(
+        Kind==EMudMachine::Loader?FVector(72,0,20):FVector(-55,0,-23));
+    return GetActorTransform().InverseTransformPosition(Center)*.01;
+}
+
+void AMudMachine::FinishRollover(double Dt,const AMudTerrain& Terrain)
+{
+    if(RolledSide && RollProgress<1.)
+    {
+        RollProgress=FMath::Min(1.,RollProgress+Dt/.86);
+        UpdatePose(Terrain);
+    }
+}
+
 void AMudMachine::Drive(double Dt, double Throttle, double Steering, bool bBrake, AMudTerrain& Terrain,
     const TArray<AMudMachine*>& Fleet)
 {
-    if (RolledSide != 0)
-        return;
+    if(Dt<=0.)return;
+    if (RolledSide != 0) { FinishRollover(Dt,Terrain); return; }
+    ContactBlock=EBlock::None;
     const FVector2D PreviousPosition = Position;
     const double PreviousHeading = Heading;
     for (auto& Wheel : Wheels)
@@ -791,15 +840,39 @@ void AMudMachine::Drive(double Dt, double Throttle, double Steering, bool bBrake
     SteeringCommand = MachineMotion::Approach(SteeringCommand, Steering, 5, Dt, 0.12);
     DriveCommand = MachineMotion::Approach(DriveCommand, bBrake ? 0 : Throttle, bBrake ? 12 : 6, Dt, 0.16);
     const FVector2D CurrentForward = Horizontal(FRotator(0, Heading, 0).Vector());
-    double Grade = (Terrain.Height(Position + CurrentForward * 2) - Terrain.Height(Position - CurrentForward * 2)) * 0.25;
+    double Grade=0,Crossfall=0;
     if(bTracked)
     {
         const FVector2D R(-CurrentForward.Y,CurrentForward.X);
         const double Half=Kind==EMudMachine::Dozer?DozerTrackHalfContact:BeltPath.HalfStraight;
         const double TrackRadius=Kind==EMudMachine::Dozer?DozerTrackRadius:BeltPath.Radius;
-        Grade=TrackGround::Fit([&](double X,double Y){return Terrain.Height(Position+CurrentForward*X+R*Y);},
-            Half,TrackRadius,Tracks.IsEmpty()?1.1:FMath::Abs(Tracks[0].LateralM),.305).Pitch;
+        const auto Support=TrackGround::Fit([&](double X,double Y){return Terrain.Height(Position+CurrentForward*X+R*Y);},
+            Half,TrackRadius,Tracks.IsEmpty()?1.1:FMath::Abs(Tracks[0].LateralM),.305);
+        Grade=Support.Pitch;
+        Crossfall=Support.Crossfall;
     }
+    else
+    {
+        const auto Support=WheelSupport(Terrain,Position,Heading,Articulation,true);
+        Grade=Support.Pitch;
+        Crossfall=Support.Crossfall;
+    }
+    const FVector LoadCenter=PayloadCentre();
+    const double HalfSpan=bTracked?1.32:Kind==EMudMachine::Dumper?1.37:1.16;
+    const double CentreHeight=MassRatio*(bTracked?1.15:1.32)+(1.-MassRatio)*FMath::Max(.25,LoadCenter.Z);
+    // Distribute total weight between axle groups, then left/right. Preserve
+    // the tare split and use the load's moment about the bogie centre.
+    const auto WheelMass=[&](const FWheelRig& Wheel)
+    {
+        const bool Rear=Wheel.bOnRearFrame || Wheel.Hub->GetRelativeLocation().X<0;
+        const double FrontX=Kind==EMudMachine::Truck?TruckFrontAxleCm:Kind==EMudMachine::Dumper?DumperFrontAxleCm:LoaderAxleCm;
+        const double RearX=Kind==EMudMachine::Truck?TruckRearSupportCm:Kind==EMudMachine::Dumper?DumperBogieCm:-LoaderAxleCm;
+        const double FrontTare=Kind==EMudMachine::Loader?.44:Kind==EMudMachine::Dumper?.50:.42;
+        const double FrontMass=FMath::Clamp(FrontTare*Info.Mass+CarriedMass*(100.*LoadCenter.X-RearX)/(FrontX-RearX),
+            .08*(Info.Mass+CarriedMass),.92*(Info.Mass+CarriedMass));
+        const double Transfer=FMath::Clamp(Stability.Utilization,-.90,.90)*FMath::Sign(Wheel.LateralM);
+        return (1.+Transfer)*(Rear?(Info.Mass+CarriedMass-FrontMass)/(Wheels.Num()-2):.5*FrontMass);
+    };
     const double WaterLimit = FordingLimit(Info.Clearance, LoadFraction);
     const double MaxSpeed = IsBladeWorking() ? 2.35 : Info.Speed;
     const double SpeedLimit = MaxSpeed * FMath::Sqrt(MassRatio);
@@ -844,9 +917,7 @@ void AMudMachine::Drive(double Dt, double Throttle, double Steering, bool bBrake
     {
         for (auto& Wheel : Wheels)
         {
-            const bool bRear = Wheel.bOnRearFrame || Wheel.Hub->GetRelativeLocation().X < 0;
-            const double Share = Kind == EMudMachine::Loader ? (bRear ? 0.4 : 1.6) : (bRear ? 1.25 : 0.5);
-            const double ContactMass = Info.Mass / Wheels.Num() + Cargo.Mass() * Share / Wheels.Num();
+            const double ContactMass=WheelMass(Wheel);
             const double Area = 4 * Wheel.ContactHalfWidthM * Wheel.RadiusM * 0.48 * (Wheel.InnerTyreOffsetM != 0 ? 2 : 1);
             const double CargoLoad = FMath::Clamp(ContactMass * 9.81 / FMath::Max(0.05, Area) / 300.0, 0.0, 1.0);
             SampleContact(Wheel.Soil, Horizontal(Wheel.Hub->GetComponentLocation()) / 100.0, Wheel.RadiusM, CargoLoad);
@@ -858,20 +929,36 @@ void AMudMachine::Drive(double Dt, double Throttle, double Steering, bool bBrake
         Grip = FMath::Lerp(TotalGrip / ContactCount, WeakestGrip, 0.30);
         Radius /= ContactCount;
     }
-    const double EffectiveGrip = (bTracked ? FMath::Min(1.0, Grip + 0.37) : Grip)*(1-BodyShare);
+    AxleSink=Sink;
+    const double GroundGrip=bTracked?FMath::Min(1.,Grip+.37):Grip;
+    const int Overturn=Stability.Advance(Crossfall,GroundGrip,Speed*LastYawRate,
+        CentreHeight,(1.-MassRatio)*LoadCenter.Y,HalfSpan,Dt);
+    const double EffectiveGrip=Stability.LongitudinalGrip(GroundGrip)*(1.-BodyShare);
     DraftForceKN=0;
-    if(Kind==EMudMachine::Dozer && IsBladeWorking() && Throttle>=0 && Speed>-.05)
+    if(Kind==EMudMachine::Dozer)
     {
-        constexpr int Teeth=13;
-        for(int I=0;I<Teeth;++I)
+        // Snapshot before this drive step. A previously raised or unloading
+        // blade may already be touching a new bank, regardless of last frame.
+        LastBladePose=Tool->GetComponentTransform();
+        BladeContact.WedgeKN=0;
+        if(Throttle>=0 && Speed>-.05)
         {
-            const auto E=DozerRig::Edge(FMath::Lerp(-DozerRig::HalfBlade,DozerRig::HalfBlade,double(I)/(Teeth-1)));
-            const FVector P=Tool->GetComponentTransform().TransformPosition({E.X,E.Y,E.Z})/100;
-            const FVector2D XY=Horizontal(P);
-            const double Depth=FMath::Max(0.,Terrain.Height(XY)-P.Z);
-            DraftForceKN+=DozerRig::DraftKN(Terrain.Surface(XY),Terrain.Wetness(XY),3.44/Teeth,Depth,0,BladeYaw);
+            for(int I=0;I<DozerRig::StripCount;++I)
+            {
+                const auto E=DozerRig::StripEdge(I);
+                const FVector P=LastBladePose.GetValue().TransformPosition({E.X,E.Y,E.Z})/100;
+                const FVector2D XY=Horizontal(P);
+                const double Depth=Terrain.Height(XY)-P.Z;
+                if(Depth>0)
+                    DraftForceKN+=DozerRig::StripDraftKN(Terrain.SurfaceLayer(XY),Terrain.Wetness(XY),Depth,BladeYaw);
+            }
+            // A mixed wedge slides on the ground. It is not suspended from
+            // the hydraulics, and its friction cannot jump with majority type.
+            const double Wet=Terrain.Wetness(Horizontal(ToolPoint()));
+            for(size_t I=0;I<Cargo.Volumes.size();++I)
+                BladeContact.WedgeKN+=DozerRig::DraftKN(static_cast<Material>(I),Wet,0,0,Cargo.Volumes[I]*TonnesPerM3[I],BladeYaw);
+            DraftForceKN+=BladeContact.WedgeKN;
         }
-        DraftForceKN+=DozerRig::DraftKN(Cargo.DominantMaterial(),Terrain.Wetness(Horizontal(ToolPoint())),0,0,Cargo.Mass(),BladeYaw);
     }
     else if(Kind==EMudMachine::Loader&&bBucketGround&&Curl>=-20&&Curl<=12&&Throttle>=0&&Speed>-.05)
     {
@@ -886,6 +973,8 @@ void AMudMachine::Drive(double Dt, double Throttle, double Steering, bool bBrake
     }
     const double PullKN=FMath::Min(Drivetrain.EnginePull(MassRatio,bTracked),EffectiveGrip*9.81)*(Info.Mass+CarriedMass)*FMath::Abs(DriveCommand);
     const double ClimbKN=(Info.Mass+CarriedMass)*9.81*FMath::Max(0.,Grade*FMath::Sign(DriveCommand))/FMath::Sqrt(1+Grade*Grade);
+    if(Kind==EMudMachine::Dozer)
+        BladeContact.PullKN=!bBrake&&Throttle>0&&DriveCommand>0?FMath::Max(0.,PullKN-ClimbKN):0;
     double HullWorkKJ=bTracked&&!bBrake?FMath::Max(0.,PullKN-DraftForceKN-ClimbKN)*.10*Dt:0;
     if(BodyShare>.001&&HullWorkKJ>Epsilon)
     {
@@ -955,12 +1044,15 @@ void AMudMachine::Drive(double Dt, double Throttle, double Steering, bool bBrake
         const double Nose=Kind==EMudMachine::Dozer?(IsBladeWorking()?3.1:1.4):Kind==EMudMachine::Truck?3.12:2.55;
         Terrain.PushTrees(Next+PushDirection*Nose,1.3,PushDirection,ForceN,ContactHeight,Dt);
     }
+    AvailableKN=PullKN;
+    Next+=FVector2D(-Forward.Y,Forward.X)*(Stability.LateralSpeed*Dt);
     const auto Blocked = [&]()
     {
         const double NextWater = Terrain.WaterDepth(Next);
-        if (Next.X < 3 || Next.Y < 3 || Next.X > Terrain.GetWorldSize() - 3 || Next.Y > Terrain.GetWorldSize() - 3 ||
-            (NextWater > WaterLimit && NextWater >= Water - 0.005))
-            return true;
+        if (Next.X < 3 || Next.Y < 3 || Next.X > Terrain.GetWorldSize() - 3 || Next.Y > Terrain.GetWorldSize() - 3)
+        { ContactBlock=EBlock::Boundary; return true; }
+        if(NextWater>WaterLimit && NextWater>=Water-1.e-7)
+        { ContactBlock=EBlock::Water; return true; }
         // Use terrain geometry, not an arbitrary maximum slope or a scripted road flag.
         // Tracks have a shorter supported span and can bridge sharper changes in grade.
         const double Rear=bTruck?TruckRearSupportCm/100:bDumper?DumperBogieCm/100:bTracked?-1.6:-LoaderAxleCm/100;
@@ -982,14 +1074,26 @@ void AMudMachine::Drive(double Dt, double Throttle, double Steering, bool bBrake
                 }
                 return Depth;
             }
-            return TerrainPassage::BellyPenetration([&](double X,double Y)
+            // Same six tyre contacts as the chassis fit. A tandem bogie's
+            // midpoint may be over a rut without either tyre being in it.
+            const auto WheelsPlane=WheelSupport(Terrain,P,Yaw,Bend,false);
+            const int Steps=FMath::Max(8,FMath::CeilToInt((Front-Rear)/.25));
+            double Depth=0;
+            for(int I=0;I<=Steps;++I)
             {
+                const double X=FMath::Lerp(Rear,Front,double(I)/Steps);
                 const FVector2D Center=bArticulated&&X<HingeOffsetCm()/100?
                     RearFramePoint(P,Yaw,Bend,X):P+F*X;
                 const FVector2D Side=bArticulated&&X<HingeOffsetCm()/100?
                     Horizontal(FRotator(0,Yaw+Bend+90,0).Vector()):R;
-                return Terrain.Height(Center+Side*Y);
-            },Rear,Front,Wheels.IsEmpty()?1.1:FMath::Abs(Wheels[0].LateralM),Clearance,.86);
+                for(int J=-2;J<=2;++J)
+                {
+                    const FVector2D At=Center+Side*(.43*J);
+                    const double Floor=WheelsPlane.At(FVector2D::DotProduct(At-P,F),FVector2D::DotProduct(At-P,R));
+                    Depth=FMath::Max(Depth,Terrain.Height(At)-Floor-Clearance);
+                }
+            }
+            return Depth;
         };
         double BeforeDepth=Penetration(Position,Heading,Articulation),AfterDepth=Penetration(Next,NextHeading,NextArticulation);
         if(bTracked&&!bBrake&&FMath::Abs(DriveCommand)>.05&&TerrainPassage::Grounds(BeforeDepth,AfterDepth))
@@ -1003,7 +1107,8 @@ void AMudMachine::Drive(double Dt, double Throttle, double Steering, bool bBrake
             HullWorkKJ-=Terrain.YieldBody(Next,R,{.72,Half},Support.Height+Clearance,{Support.Crossfall,Support.Pitch},HullWorkKJ);
             BeforeDepth=Penetration(Position,Heading,Articulation);AfterDepth=Penetration(Next,NextHeading,NextArticulation);
         }
-        if(TerrainPassage::Grounds(BeforeDepth,AfterDepth))return true;
+        BellyDepth=FMath::Max(BeforeDepth,AfterDepth);
+        if(TerrainPassage::Grounds(BeforeDepth,AfterDepth)){ ContactBlock=EBlock::Ground; return true; }
         if (bArticulated || bTruck)
         {
             if(Kind==EMudMachine::Loader)
@@ -1065,6 +1170,11 @@ void AMudMachine::Drive(double Dt, double Throttle, double Steering, bool bBrake
         return false;
     };
     bool bBlocked = Blocked();
+    if(bBlocked)
+    {
+        Stability.LateralSpeed=0;
+        if(ContactBlock==EBlock::None) ContactBlock=EBlock::Obstacle;
+    }
     if (bBlocked && FMath::Abs(Speed) > 0.85)
     {
         ++SoundImpact;
@@ -1093,11 +1203,10 @@ void AMudMachine::Drive(double Dt, double Throttle, double Steering, bool bBrake
     }
     Forward = Horizontal(FRotator(0, Heading, 0).Vector());
     const FVector2D Side(-Forward.Y, Forward.X);
-    const double CrossSlope = (Terrain.Height(Position - Side * 1.1) - Terrain.Height(Position + Side * 1.1)) / 2.2;
-    const double RollLimit = (bTracked ? 0.96 : 0.80) - LoadFraction * 0.23 - FMath::Abs(SteeringCommand * Speed) * 0.023;
-    if (FMath::Abs(Speed) > 0.1 && FMath::Abs(CrossSlope) > RollLimit)
+    if (Overturn)
     {
-        RolledSide = CrossSlope > 0 ? 1 : -1;
+        RolledSide=Overturn;
+        RollProgress=0;
         Halt();
         bUnload = false;
         bGravitySpilling = false;
@@ -1107,6 +1216,7 @@ void AMudMachine::Drive(double Dt, double Throttle, double Steering, bool bBrake
     }
     const double Travel = bTracked ? FVector2D::DotProduct(Position - PreviousPosition, Forward) : DriveTravel;
     const double YawRadians = FMath::DegreesToRadians(FRotator::NormalizeAxis(Heading - PreviousHeading));
+    LastYawRate=YawRadians/Dt;
     const double Spin = RolledSide != 0 ? 0 : Drivetrain.WheelSpeed * Dt - Travel;
     AnimateRunningGear(Travel + Spin, YawRadians, FrontSteering, SteeringStep.RearTravel + Spin, SteeringStep.RearYaw);
     UpdatePose(Terrain);
@@ -1117,7 +1227,7 @@ void AMudMachine::Drive(double Dt, double Throttle, double Steering, bool bBrake
     RoadFinish(Terrain,Dt,SoundTravel*Dt);
     SoundSteering = FMath::Clamp(FMath::Abs(SteeringStep.FrontYaw - SteeringStep.RearYaw) / Dt, 0.0, 1.0);
     TrackTravel += FMath::Max(FMath::Abs(Travel), FMath::Abs(SteeringStep.RearTravel));
-    TrackScrub += FMath::Abs(Spin) + (bTracked ? FMath::Abs(YawRadians) * BeltPath.HalfStraight :
+    TrackScrub += FMath::Abs(Stability.LateralSpeed)*Dt + FMath::Abs(Spin) + (bTracked ? FMath::Abs(YawRadians) * BeltPath.HalfStraight :
         FMath::Abs(SteeringStep.FrontYaw - SteeringStep.RearYaw) * 0.55);
     const double ImprintDistance = TrackTravel + TrackScrub;
     if (ImprintDistance < (bTracked ? 0.65 : 0.30))
@@ -1160,9 +1270,7 @@ void AMudMachine::Drive(double Dt, double Throttle, double Steering, bool bBrake
             const double WheelScrub = FMath::Clamp(FMath::Max(Scrub, FMath::Abs(LateralTravel) / FMath::Max(0.05, Distance)), 0.0, 1.0);
             const double Outward = FMath::Abs(LateralTravel) > 0.025 ? FMath::Sign(LateralTravel) : FMath::Sign(Wheel.LateralM);
             const int32 Steps = FMath::Max(1, FMath::CeilToInt(Distance / 0.28));
-            const bool bRear = Wheel.bOnRearFrame || Wheel.Hub->GetRelativeLocation().X < 0;
-            const double Share = Kind == EMudMachine::Loader ? (bRear ? 0.4 : 1.6) : (bRear ? 1.25 : 0.5);
-            const double ContactMass = Info.Mass / Wheels.Num() + Cargo.Mass() * Share / Wheels.Num();
+            const double ContactMass=WheelMass(Wheel);
             const double Area = 4 * Wheel.ContactHalfWidthM * Wheel.RadiusM * 0.48 * (Wheel.InnerTyreOffsetM != 0 ? 2 : 1);
             const double ContactPressure = FMath::Clamp(ContactMass * 9.81 / FMath::Max(0.05, Area) / 100.0, 0.2, 3.5);
             const double Pressure = ContactPressure * ImprintDistance / (0.55 * Steps);
@@ -1226,6 +1334,9 @@ void AMudMachine::ToggleUnload()
 
 void AMudMachine::Halt()
 {
+    Stability={}; LastYawRate=0;
+    ContactBlock=EBlock::None;
+    AxleSink=AvailableKN=BellyDepth=0;
     bBogged = false;
     Drivetrain = {};
     Speed = DriveCommand = SteeringCommand = ValveA = ValveB = ValveCurl = ValveSwing = ValveTilt = 0;
@@ -1257,6 +1368,7 @@ void AMudMachine::StopWork()
         RearFrame->SetRelativeLocationAndRotation(FVector::ZeroVector, FRotator::ZeroRotator);
     AnimateRunningGear(0, 0, 0);
     Bed = {};
+    PreviousBedFrame.Reset();
     BladeLift = 0.67;
     BladeDatum.Reset();
     BladeHeapAnchor.Reset();
@@ -1264,7 +1376,7 @@ void AMudMachine::StopWork()
     bGravitySpilling = false;
     MaterialMoved = 0;
     LastWorkVolume=0;
-    DraftForceKN=0;LastBladePose.Reset();
+    DraftForceKN=0;BladeContact={};LastBladePose.Reset();
     TrackTravel = TrackScrub = 0;
     for (auto& Wheel : Wheels)
     {
@@ -1291,9 +1403,9 @@ double AMudMachine::BladeClearance(const AMudTerrain& Terrain, double Lift) cons
     const FTransform& Chassis = GetActorTransform();
     const auto O=DozerRig::Origin(Lift,BladeYaw,BucketTilt);
     double Clearance = TNumericLimits<double>::Max();
-    for (int I=0;I<=12;++I)
+    for (int I=0;I<=2*DozerRig::StripCount;++I)
     {
-        const auto P=DozerRig::Edge(FMath::Lerp(-DozerRig::HalfBlade,DozerRig::HalfBlade,I/12.));
+        const auto P=DozerRig::Edge(DozerRig::HalfBlade*(I/double(DozerRig::StripCount)-1));
         const auto R=DozerRig::BladeRotate(P,Lift,BladeYaw,BucketTilt);
         const FVector Edge = Chassis.TransformPosition({O.X+R.X,O.Y+R.Y,O.Z+R.Z}) / 100;
         Clearance = FMath::Min(Clearance, Edge.Z - Terrain.Height(Horizontal(Edge)));
@@ -1405,6 +1517,9 @@ void AMudMachine::ReceiveLoad(const Earthwork::Load& Added,double Wetness)
 
 void AMudMachine::FlushReceivedLoad()
 {
+    // Sample the frame once per pour step, including steps with no airborne load.
+    // Every packet in one step sees the same start and end transforms.
+    if (TipBed) PreviousBedFrame = TipBed->GetComponentTransform();
     if(!bReceivedLoad) return;
     bReceivedLoad=false;
     Payload->SetVisibility(true);
@@ -1413,11 +1528,17 @@ void AMudMachine::FlushReceivedLoad()
     UpdateLoadSurface(Cargo.Volume()/Capacity());
 }
 
-bool AMudMachine::InterceptMaterial(FVector From, FVector& To, FVector& Velocity, Load& Material, bool bReceive, double IncomingWet)
+bool AMudMachine::InterceptMaterial(FVector From, FVector& To, FVector& Velocity, Load& Material,
+    bool bReceive, double IncomingWet, double Dt)
 {
-    if (!TipBed || RolledSide != 0 || (bReceive && Material.Volume() <= Epsilon)) return false;
+    if (!TipBed || RolledSide != 0 || (bReceive && Material.Volume() <= 0)) return false;
     const FTransform Pose = TipBed->GetComponentTransform();
-    const FVector A = Pose.InverseTransformPosition(From * 100);
+    // A reset or loading a save is not motion through the intervening world.
+    const bool Moving = Dt > 0 && PreviousBedFrame.IsSet() &&
+        FVector::DistSquared(Pose.GetLocation(), PreviousBedFrame->GetLocation()) < FMath::Square(2800. * Dt) &&
+        Pose.GetRotation().AngularDistance(PreviousBedFrame->GetRotation()) < 4.2 * Dt;
+    const FTransform& Start = Moving ? PreviousBedFrame.GetValue() : Pose;
+    const FVector A = Start.InverseTransformPosition(From * 100);
     const FVector B = Pose.InverseTransformPosition(To * 100);
     const FVector Delta = B - A;
     const bool bTruck = Kind == EMudMachine::Truck;
@@ -1427,7 +1548,11 @@ bool AMudMachine::InterceptMaterial(FVector From, FVector& To, FVector& Velocity
     {
         return bTruck ? 119.0 : FMath::Lerp(62.0, 103.0, FMath::Clamp(X / 365.0, 0.0, 1.0));
     };
+    if (FMath::Min(A.X, B.X) > Front || FMath::Max(A.X, B.X) < 0 ||
+        FMath::Min(A.Y, B.Y) > HalfWidth || FMath::Max(A.Y, B.Y) < -HalfWidth) return false;
     const double Floor = BedHeightAt(B);
+    const double StartGap = A.Z - BedHeightAt(A);
+    const double EndGap = B.Z - Floor;
     double HitTime = 2;
     FVector Normal = FVector::ZeroVector;
     bool bFloor = false;
@@ -1439,7 +1564,8 @@ bool AMudMachine::InterceptMaterial(FVector From, FVector& To, FVector& Velocity
             P.Z < 0 || (!IsFloor && P.Z > (FMath::Abs(N.X) > 0 ? 119 : Rim(P.X)))) return;
         HitTime = T; Normal = N; bFloor = IsFloor;
     };
-    if (Delta.Z < -0.00001) Contact(A.Z <= Floor ? 0.0 : (Floor - A.Z) / Delta.Z, FVector::UpVector, true);
+    if (EndGap <= 0 && (StartGap > 0 || Delta.Z < -0.00001))
+        Contact(StartGap <= 0 ? 0.0 : StartGap / (StartGap - EndGap), FVector::UpVector, true);
     for (const double Side : {-1.0, 1.0})
         if (FMath::Abs(Delta.Y) > 0.00001)
             Contact((Side * HalfWidth - A.Y) / Delta.Y,
@@ -1447,11 +1573,13 @@ bool AMudMachine::InterceptMaterial(FVector From, FVector& To, FVector& Velocity
     if (FMath::Abs(Delta.X) > 0.00001)
     {
         Contact((Front - A.X) / Delta.X, FVector(A.X > Front ? 1 : -1, 0, 0), false);
-        if (bTruck) Contact(-A.X / Delta.X, FVector(A.X < 0 ? -1 : 1, 0, 0), false);
+        if (bTruck && Bed.Angle < 25) Contact(-A.X / Delta.X, FVector(A.X < 0 ? -1 : 1, 0, 0), false);
     }
     if (HitTime > 1) return false;
     FVector Hit = A + Delta * HitTime;
-    if (bReceive && bFloor && Bed.Angle < 8 && Cargo.Volume() < Capacity() - Epsilon)
+    const FVector SurfaceVelocity = Moving ?
+        (Pose.TransformPosition(Hit) - Start.TransformPosition(Hit)) / (100. * Dt) : FVector::ZeroVector;
+    if (bReceive && bFloor && Bed.Angle < 25 && Cargo.Volume() < Capacity())
     {
         const Load Received = Material.Take(FMath::Max(0.0, Capacity() - Cargo.Volume()));
         const FVector2D Arrival(FMath::Clamp(Hit.X / Front,.16,.84),FMath::Clamp(Hit.Y / HalfWidth,-.65,.65));
@@ -1462,31 +1590,33 @@ bool AMudMachine::InterceptMaterial(FVector From, FVector& To, FVector& Velocity
         bReceivedLoad=true;
         // The same cargo drives axle loads, rendering and save/load; no visual-only copies.
     }
-    if (bFloor && Material.Volume() > Epsilon)
+    if (bFloor && Material.Volume() > 0)
     {
-        // Excess or a raised bed sheds over the nearest side, never disappears.
+        // A raised bed drains down the liner through the open rear. Only a
+        // brim-full closed bed sheds over the sides. Keep the remainder in flight.
         const double Side = Hit.Y >= 0 ? 1 : -1;
         Hit = B;
         Hit.Z = FMath::Max(Hit.Z, Floor + 0.1);
-        Velocity = Pose.TransformVectorNoScale(FVector(0, Side * 0.8, 0));
+        const FVector Slide = Bed.Angle >= 25 ? FVector(-2.2, 0, 0) : FVector(0, Side * 0.9, 0);
+        Velocity = SurfaceVelocity + Pose.TransformVectorNoScale(Slide);
     }
     else
     {
         const FVector WorldNormal = Pose.TransformVectorNoScale(Normal).GetSafeNormal();
-        Velocity -= WorldNormal * FMath::Min(0.0, FVector::DotProduct(Velocity, WorldNormal)) * 1.15;
+        Velocity -= WorldNormal * FMath::Min(0.0, FVector::DotProduct(Velocity - SurfaceVelocity, WorldNormal)) * 1.15;
         Hit += Normal * 0.5;
     }
     To = Pose.TransformPosition(Hit) / 100.0;
     return true;
 }
 
-double AMudMachine::EmptyBucket(double Amount, AMudTerrain& Terrain, const TArray<AMudMachine*>& Fleet)
+double AMudMachine::EmptyBucket(double Amount, AMudTerrain& Terrain, FVector OutletVelocity)
 {
     const FVector Point = ToolPoint();
     const FVector2D XY = Horizontal(Point);
     if (XY.X > 1 && XY.Y > 1 && XY.X < Terrain.GetWorldSize() - 1 && XY.Y < Terrain.GetWorldSize() - 1)
     {
-        const auto Released = Cargo.Take(Amount);
+        const auto Released = Cargo.Take(Cargo.Volume() - Amount <= Epsilon ? Cargo.Volume() : Amount);
         if (Kind == EMudMachine::Dozer)
         {
             const FVector2D Across = Horizontal(Tool->GetRightVector()).GetSafeNormal();
@@ -1498,10 +1628,16 @@ double AMudMachine::EmptyBucket(double Amount, AMudTerrain& Terrain, const TArra
         }
         else
         {
-            const FVector PourDirection = TipBed ? -TipBed->GetForwardVector() :
-                (Turret ? Turret->GetForwardVector() : GetActorForwardVector());
             const auto* Outlet = TipBed ? TipBed.Get() : (BucketTiltPivot ? BucketTiltPivot.Get() : Tool.Get());
-            const FVector Lip = TipBed ? TipBed->GetComponentTransform().TransformPosition({-12,0,10})*.01 : Point;
+            const FVector PourDirection = TipBed ? -TipBed->GetForwardVector() :
+                (Turret ? FVector::ZeroVector : GetActorForwardVector());
+            // The inverted excavator bucket empties almost vertically. Avoid
+            // normalising its near-vertical floor into a full horizontal throw.
+            if (Turret)
+            {
+                const FVector Slide = -Outlet->GetForwardVector();
+                OutletVelocity += FVector(Slide.X, Slide.Y, 0.) * (1. - .45 * CargoWet);
+            }
             // A broad sheet at the lip narrows as the bucket empties. Adjacent
             // portions leave at slightly different speeds and break up in flight.
             const double Width=Kind==EMudMachine::Excavator?.62:(TipBed?.91:1.04);
@@ -1521,9 +1657,9 @@ double AMudMachine::EmptyBucket(double Amount, AMudTerrain& Terrain, const TArra
                 const double T=I/3.-1.;
                 const double Across=Radius*(T+.075*FMath::Cos(Phase*.75+I*3.2));
                 const Load Lane=I==Lanes-1?Stream:Stream.Take(Released.Volume()*Share[I]/Total);
-                Terrain.Pour(Lip+Outlet->GetRightVector()*Across,PourDirection,
+                Terrain.Pour(Point+Outlet->GetRightVector()*Across,PourDirection,
                     Kind==EMudMachine::Excavator?1.90:2.35,Lane,CargoWet,
-                    FMath::Sin(Phase*1.35+I*2.13));
+                    FMath::Sin(Phase*1.35+I*2.13),OutletVelocity);
             }
         }
         return Released.Volume();
@@ -1547,7 +1683,8 @@ void AMudMachine::Work(double Dt, double AxisA, double AxisB, AMudTerrain& Terra
         ? BladeDeposit(Tool->GetComponentTransform(),Cargo.Volume()/Capacity(),CargoWet) : FVector2D::ZeroVector;
     double BladeInput = 0;
     const double DigResistance = Properties(Terrain.Surface(Horizontal(PreviousTip))).DigResistance;
-    const double HydraulicScale = 1.0 / (1.0 + MaterialMoved * DigResistance * 0.12 + Cargo.Mass() * 0.015);
+    const double LiftedMass = Kind==EMudMachine::Dozer ? 0. : Cargo.Mass();
+    const double HydraulicScale = 1.0 / (1.0 + MaterialMoved * DigResistance * 0.12 + LiftedMass * 0.015);
     const auto Move = [Dt, HydraulicScale](double Now, double Target, double Rate, double Response = 0.13)
     {
         return MachineMotion::Approach(Now, Target, Rate * HydraulicScale, Dt, Response);
@@ -1746,7 +1883,11 @@ void AMudMachine::Work(double Dt, double AxisA, double AxisB, AMudTerrain& Terra
     }
     const FVector Point = ToolPoint();
     const FVector2D XY = Horizontal(Point);
-    const FVector PreviousContact = LastToolContact.Get(PreviousTip);
+    const FVector LastContact = LastToolContact.Get(PreviousTip);
+    // Discard resets and teleports, while retaining actual motion from Drive
+    // (including turning) and from the hydraulic joints in this interval.
+    const FVector PreviousContact = FVector::DistSquared(Point, LastContact) <= FMath::Square(26. * Dt) ?
+        LastContact : PreviousTip;
     LastToolContact = Point;
     const double Ground = Terrain.Height(XY);
     double Clearance = Kind == EMudMachine::Dozer ? BladeClearance(Terrain, BladeLift + Blade) : Point.Z - Ground;
@@ -1763,6 +1904,12 @@ void AMudMachine::Work(double Dt, double AxisA, double AxisB, AMudTerrain& Terra
         }
     }
     bBucketGround = Clearance <= (Kind == EMudMachine::Dozer ? 0.08 : 0.16);
+    double BladeAdvance=0, BladePress=0;
+    if(Kind==EMudMachine::Dozer && LastBladePose.IsSet())
+    {
+        const bool Pressing=bBucketGround&&!bUnload&&BladeInput<=.08;
+        BladePress=BladeContact.Press(Dt,Speed*Dt,Pressing?DraftForceKN:0.);
+    }
     double Moved = 0;
     double SpillVolume = 0;
     Material WorkedMaterial = Material::Soil;
@@ -1784,8 +1931,10 @@ void AMudMachine::Work(double Dt, double AxisA, double AxisB, AMudTerrain& Terra
         if (bCanTip)
         {
             WorkedMaterial = Cargo.DominantMaterial();
-            const double Rate=TipBed?4.6:(Kind==EMudMachine::Loader?3.6:(Kind==EMudMachine::Excavator?3.2:8.));
-            Moved = EmptyBucket(Dt * Rate, Terrain, Fleet);
+            const double Rate = TipBed ? MaterialTransfer::BedFlow(Cargo, Capacity(), CargoWet, TipBed->GetComponentRotation().Pitch) :
+                (Kind==EMudMachine::Loader ? 3.6 : (Kind==EMudMachine::Excavator ? 3.2 : 8.));
+            if (Rate > 0. && Dt > 0.)
+                Moved = EmptyBucket(Dt * Rate, Terrain, (Point - PreviousContact) / Dt);
         }
         if (Cargo.Volume() < Epsilon)
         {
@@ -1844,8 +1993,8 @@ void AMudMachine::Work(double Dt, double AxisA, double AxisB, AMudTerrain& Terra
                     const FVector Tip = BucketPose.TransformPosition(BucketLip + FVector(0, Side, 0)) / 100.0;
                     BiteDepth += FMath::Clamp(Terrain.Height(Horizontal(Tip)) - Tip.Z + 0.02, 0.0, 0.45) / ToothSamples;
                 }
-                const double SweptVolume = (2 * BucketHalfWidthCm / 100) * BiteDepth * IntakeTravel;
-                const double Amount = FMath::Min3(Dt * 3.2, SweptVolume, Capacity() - Cargo.Volume());
+                const double Amount = MaterialTransfer::BucketBite(2 * BucketHalfWidthCm / 100, BiteDepth,
+                    IntakeTravel, 1., Capacity() - Cargo.Volume(), Dt * 3.2);
                 // A short footprint keeps the cut at the teeth while accommodating the metre terrain grid.
                 const Load Cut = Terrain.CutPass(XY, Across, FVector2D(BucketHalfWidthCm / 100 + 0.25, 0.60),
                     Amount, Floor, {AcrossSlope, 0}, true);
@@ -1859,35 +2008,48 @@ void AMudMachine::Work(double Dt, double AxisA, double AxisB, AMudTerrain& Terra
                 DigPhase = EDigPhase::Lift;
         }
     }
-    else if (Kind == EMudMachine::Loader && bBucketGround && Speed > 0.08 && Curl >= -20 && Curl <= 12 &&
-        FVector2D::Distance(XY, Horizontal(PreviousContact)) > 0.0001)
+    else if (Kind == EMudMachine::Loader && bBucketGround && Curl >= -20 && Curl <= 12 &&
+        Cargo.Volume() < Capacity())
     {
         const FVector Lateral = Tool->GetRightVector();
         const FVector2D Across = Horizontal(Lateral).GetSafeNormal();
         const double AcrossSlope = Lateral.Z / FMath::Max(0.5, Horizontal(Lateral).Size());
-        const double Free = FMath::Max(0.0, Capacity() - Cargo.Volume());
-        const double Amount = Dt * FMath::Min(4.2, Speed * 3.0);
-        Load Cut = Terrain.SweepCut(PreviousContact - FVector(0, 0, 0.035), Point - FVector(0, 0, 0.035),
-            Across, FVector2D(1.41, 0.50), Amount, {AcrossSlope, 0});
-        const double Displaced = Cut.Volume();
-        const Material CutMaterial = Cut.DominantMaterial();
-        ReceiveLoad(Cut.Take(Free),Terrain.Wetness(XY));
-        if (Cut.Volume() > Epsilon)
+        const FVector2D Forward(Across.Y, -Across.X);
+        const double Advance = FVector2D::DotProduct(XY - Horizontal(PreviousContact), Forward);
+        const FVector BeforeCurl = GetActorTransform().TransformPosition(
+            LoaderPin(LoaderRig::CuttingEdge(Boom, PreviousAngles[2]))) / 100.;
+        const double Rollback = Curl > PreviousAngles[2] ? FVector2D::DotProduct(XY - Horizontal(BeforeCurl), Forward) : 0.;
+        const double Travel = MaterialTransfer::LoaderStroke(Advance, Speed * Dt, Rollback);
+        // Integrate the submerged part of the actual cutting edge. A turn in
+        // place, a stationary full bucket or reversing cannot mine the footprint.
+        constexpr int32 Samples = 13;
+        constexpr double HalfWidth = 1.41;
+        double Depth = 0;
+        for (int32 I = 0; I < Samples; ++I)
         {
-            const Load Left = Cut.Take(Cut.Volume() * 0.5);
-            Terrain.Deposit(XY - Across * 1.65, 0.55, Left);
-            Terrain.Deposit(XY + Across * 1.65, 0.55, Cut);
+            const double Side = HalfWidth * (2. * (I + .5) / Samples - 1.);
+            const FVector Lip = Point + Lateral * Side;
+            Depth += FMath::Clamp(Terrain.Height(Horizontal(Lip)) - Lip.Z + .035, 0., 1.1) / Samples;
         }
-        SpillVolume = Moved = Displaced;
-        WorkedMaterial = CutMaterial;
+        const double Opening = FMath::Cos(FMath::DegreesToRadians(Tool->GetComponentRotation().Pitch));
+        const double Amount = MaterialTransfer::BucketBite(2. * HalfWidth, Depth, Travel, Opening,
+            Capacity() - Cargo.Volume(), Dt * 4.2);
+        if (Amount > Epsilon)
+        {
+            const Load Cut = Terrain.SweepCut(PreviousContact - FVector(0, 0, .035), Point - FVector(0, 0, .035),
+                Across, FVector2D(HalfWidth, .50), Amount, {AcrossSlope, 0});
+            ReceiveLoad(Cut, Terrain.Wetness(XY));
+            SpillVolume = Moved = Cut.Volume();
+            WorkedMaterial = Cut.DominantMaterial();
+        }
     }
     else if (Kind == EMudMachine::Dozer)
     {
-        const FTransform PreviousPose=LastBladePose.Get(Tool->GetComponentTransform());
-        LastBladePose=Tool->GetComponentTransform();
+        const FTransform PreviousPose=LastBladePose.Get(PreviousBucketPose);
+        const FTransform& Pose=Tool->GetComponentTransform();
         const FVector2D Across = Horizontal(Tool->GetRightVector()).GetSafeNormal();
         const FVector2D Forward(Across.Y, -Across.X);
-        if (Cargo.Volume() > Epsilon && (Speed < -0.12 || Clearance > 0.20))
+        if (Cargo.Volume() > 0 && (Speed < -0.12 || (DriveCommand<0 && Speed<0) || Clearance > 0.20))
         {
             const FVector2D Heap = PreviousBladeHeap;
             const auto Released = Cargo.Take(Cargo.Volume());
@@ -1898,34 +2060,44 @@ void AMudMachine::Work(double Dt, double AxisA, double AxisB, AMudTerrain& Terra
                 GetActorForwardVector(), -BIG_NUMBER, 0.42);
             Moved = Released.Volume();
         }
-        else if (bBucketGround && Speed > 0.08 && FVector2D::Distance(XY, Horizontal(PreviousContact)) > 0.0001)
+        else if (bBucketGround && Speed>=0 && BladeInput<=.08)
         {
-            BladeFlowTravel += Speed * Dt * (1.0 - Terrain.Wetness(XY) * 0.32);
             const FVector Up = Tool->GetUpVector();
             const FVector2D Gradient = -Horizontal(Up) / FMath::Max(0.65, Up.Z);
             const FVector2D Slopes(FVector2D::DotProduct(Gradient, Across), FVector2D::DotProduct(Gradient, Forward));
             Load Cut;
-            constexpr int Strips=12;
-            const double Amount=Dt*FMath::Min(5.,Speed*3.8);
-            if(bGrade)
+            constexpr int Strips=DozerRig::StripCount;
+            const FVector2D Reach(DozerRig::StripWidth*.5+.025,.45);
+            // Each wing travels a different distance when pivoting or angling.
+            // Do not turn vertical auto-grade or stationary chassis settling
+            // into forward excavation. Use the actual lip as the cut plane.
+            const bool Driving=LastBladePose.IsSet() && (Speed>0 || FMath::Abs(SteeringCommand)>.001);
+            const bool Angling=FMath::Abs(AxisB+Direct.Swing)>.001;
+            for(int I=0;I<Strips;++I)
+            {
+                const auto E=DozerRig::StripEdge(I);
+                const FVector Local(E.X,E.Y,E.Z);
+                const FVector From=PreviousPose.TransformPosition(Local)/100;
+                const FVector To=Pose.TransformPosition(Local)/100;
+                const FVector Driven=PreviousBucketPose.TransformPosition(Local)/100;
+                FVector Motion=Driving?Driven-From:FVector::ZeroVector;
+                if(Angling)Motion+=To-Driven;
+                const double Travel=FMath::Max(0.,FVector2D::DotProduct(Horizontal(Motion),Forward));
+                BladeAdvance+=(Travel+BladePress)/Strips;
+                const double Budget=DozerRig::CutBudget(Dt,Travel,BladePress);
+                if(!bGrade && Budget>Epsilon)
+                    Cut.Receive(Terrain.SweepCut(From,To,Across,Reach,Budget,Slopes));
+            }
+            BladeFlowTravel += BladeAdvance * (1.0 - Terrain.Wetness(XY) * 0.32);
+            if(bGrade && BladeAdvance>0)
             {
                 TArray<FVector> Edge;
                 for(int I=0;I<=Strips;++I)
                 {
                     const auto E=DozerRig::Edge(FMath::Lerp(-DozerRig::HalfBlade,DozerRig::HalfBlade,I/double(Strips)));
-                    Edge.Add(Tool->GetComponentTransform().TransformPosition(FVector(E.X,E.Y,E.Z))/100);
+                    Edge.Add(Pose.TransformPosition(FVector(E.X,E.Y,E.Z))/100);
                 }
-                Moved=Terrain.Grade(XY,Across,{1.72,.9},Speed*1.8*Dt,Point.Z-.035,Slopes,&Edge);
-            }
-            else for(int I=0;I<Strips;++I)
-            {
-                const double Side=FMath::Lerp(-DozerRig::HalfBlade,DozerRig::HalfBlade,(I+.5)/Strips);
-                const auto E=DozerRig::Edge(Side);
-                const FVector Local(E.X,E.Y,E.Z);
-                const FVector To=Tool->GetComponentTransform().TransformPosition(Local)/100-FVector(0,0,.035);
-                const FVector From=PreviousPose.TransformPosition(Local)/100-FVector(0,0,.035);
-                const FVector2D Reach(3.44/Strips*.5+.025,.45);
-                Cut.Receive(Terrain.SweepCut(From,To,Across,Reach,Amount/Strips,Slopes));
+                Moved=Terrain.Grade(XY,Across,{DozerRig::HalfBlade/100,.9},BladeAdvance*1.8,Point.Z,Slopes,&Edge);
             }
             if(!bGrade)
             {
@@ -1933,7 +2105,7 @@ void AMudMachine::Work(double Dt, double AxisA, double AxisB, AMudTerrain& Terra
                 WorkedMaterial = Cut.DominantMaterial();
                 const Load Held = Cut.Take(Capacity() - Cargo.Volume());
                 ReceiveLoad(Held,Terrain.Wetness(XY));
-                if (Cut.Volume() > Epsilon)
+                if (Cut.Volume() > 0)
                 {
                     // Material spills to both sides. Turning and crossfall move the larger share to one wing.
                     const double RightShare = FMath::Clamp(0.57 - Slopes.X * 0.6 - SteeringCommand * 0.28 + BladeYaw / 50.0, 0.10, 0.90);
@@ -1941,7 +2113,8 @@ void AMudMachine::Work(double Dt, double AxisA, double AxisB, AMudTerrain& Terra
                     for (const double Side : {-1.0, 1.0})
                     {
                         const Load& Spill = Side > 0 ? RightLoad : Cut;
-                        const FVector2D Wing = XY + Across * (Side * 1.68);
+                        const auto Corner=DozerRig::Edge(DozerRig::HalfBlade*Side);
+                        const FVector2D Wing=Horizontal(Pose.TransformPosition({Corner.X,Corner.Y,Corner.Z}))/100;
                         const FVector2D SidePile = Wing - Forward * 0.52 + Across * (Side * 0.77);
                         Terrain.Spread(SidePile, Across, {0.96, 1.32}, Spill);
                         Terrain.ShowSpill(FVector(Wing.X, Wing.Y, Terrain.MeshHeight(Wing) + 0.04), Spill.Volume(),
@@ -1952,17 +2125,22 @@ void AMudMachine::Work(double Dt, double AxisA, double AxisB, AMudTerrain& Terra
             }
         }
     }
-    if (Kind == EMudMachine::Dozer && bBucketGround && Speed > 0.08 && Cargo.Volume() > Epsilon)
+    if(Kind==EMudMachine::Dozer)LastBladePose.Reset();
+    if (Kind == EMudMachine::Dozer && BladeAdvance>0 && Cargo.Volume() > Epsilon)
     {
         const FVector2D Across = Horizontal(Tool->GetRightVector()).GetSafeNormal();
         const double Rate = Cargo.Volume() * (FMath::Abs(BladeYaw) / 25.0 * 0.38 +
             FMath::Abs(BucketTilt)/DozerRig::MaxTilt*.16+
             FMath::Max(0.0, Cargo.Volume() / Capacity() - 0.35) * 0.22);
-        Load SideFlow = Cargo.Take(Rate * Dt);
+        Load SideFlow = Cargo.Take(Rate * FMath::Min(Dt,BladeAdvance/.65));
         const double RightFraction=FMath::Clamp(.5+BladeYaw/25.0*.45+BucketTilt/DozerRig::MaxTilt*.12,.05,.95);
         const Load RightFlow=SideFlow.Take(SideFlow.Volume()*RightFraction);
-        Terrain.Spread(XY+Across*2.25,Across,{.85,1.15},RightFlow);
-        Terrain.Spread(XY-Across*2.25,Across,{.85,1.15},SideFlow);
+        for(double Side:{-1.,1.})
+        {
+            const auto E=DozerRig::Edge(DozerRig::HalfBlade*Side);
+            const FVector2D Wing=Horizontal(Tool->GetComponentTransform().TransformPosition({E.X,E.Y,E.Z}))/100;
+            Terrain.Spread(Wing+Across*(Side*.53),Across,{.85,1.15},Side>0?RightFlow:SideFlow);
+        }
     }
     if (SpillVolume > Epsilon)
         Terrain.ShowSpill(FVector(Point.X, Point.Y, FMath::Max(Ground, Point.Z)), SpillVolume,
@@ -2158,81 +2336,30 @@ void AMudMachine::UpdatePose(const AMudTerrain& Terrain)
 {
     const FVector2D Forward = Horizontal(FRotator(0, Heading, 0).Vector());
     const FVector2D Right(-Forward.Y, Forward.X);
-    const double FrontSupport = Kind == EMudMachine::Truck ? TruckFrontAxleCm / 100 :
-        (Kind == EMudMachine::Dumper ? DumperFrontAxleCm / 100 : (RearFrame ? LoaderAxleCm / 100 : 1.7));
-    const double RearSupport = Kind == EMudMachine::Truck ? -TruckRearSupportCm / 100 : FrontSupport;
-    const FVector2D FrontAxle = Position + Forward * FrontSupport;
-    const double RearFrameAxle = (Kind == EMudMachine::Dumper ? DumperBogieCm : -LoaderAxleCm) / 100;
-    const FVector2D RearAxle = RearFrame ? RearFramePoint(Position, Heading, Articulation, RearFrameAxle)
-        : Position - Forward * RearSupport;
     const bool bTracked = Kind == EMudMachine::Dozer || Kind == EMudMachine::Excavator;
     const double LoadFraction = Kind==EMudMachine::Dozer?0:Cargo.Volume() / Capacity();
-    const FVector2D RearForward = Horizontal(FRotator(0, Heading + Articulation, 0).Vector());
-    const FVector2D RearRight(-RearForward.Y, RearForward.X);
-    double SupportSink[4]{};
-    int32 SupportCount[4]{};
-    for (const auto& Wheel : Wheels)
-    {
-        if (!Wheel.Soil.Initialized)
-            continue;
-        const bool bRear = Wheel.bOnRearFrame || Wheel.Hub->GetRelativeLocation().X < 0;
-        const int32 Group = (bRear ? 2 : 0) + (Wheel.LateralM > 0 ? 1 : 0);
-        SupportSink[Group] += Wheel.Soil.Sink;
-        ++SupportCount[Group];
-    }
-    for (const auto& Track : Tracks)
-    {
-        if (!Track.Soil.Initialized)
-            continue;
-        const int32 Side = Track.LateralM > 0 ? 1 : 0;
-        SupportSink[Side] = SupportSink[Side + 2] = Track.Soil.Sink;
-        SupportCount[Side] = SupportCount[Side + 2] = 1;
-    }
-    const auto SinkAt = [&](FVector2D Axle, FVector2D Lateral, int32 Group)
-    {
-        return SupportCount[Group] > 0 ? SupportSink[Group] / SupportCount[Group] :
-            Terrain.ContactSink(Axle + Lateral * 1.1, bTracked, LoadFraction);
-    };
-    const double FrontLeft = SinkAt(FrontAxle, -Right, 0), FrontRight = SinkAt(FrontAxle, Right, 1);
-    const double RearLeft = SinkAt(RearAxle, -RearRight, 2), RearRightSink = SinkAt(RearAxle, RearRight, 3);
-    const double FrontSink = (FrontLeft + FrontRight) * 0.5, RearSink = (RearLeft + RearRightSink) * 0.5;
-    const auto AxleHeight = [&](FVector2D Axle, FVector2D Lateral)
-    {
-        const double Center = Terrain.Height(Axle);
-        if (bTracked)
-            return Center;
-        const double Gauge=Wheels.IsEmpty()?1.1:FMath::Abs(Wheels[0].LateralM);
-        return (Terrain.Height(Axle-Lateral*Gauge)+Terrain.Height(Axle+Lateral*Gauge))*.5;
-    };
-    const double Front = AxleHeight(FrontAxle, Right) - FrontSink;
-    const double Back = AxleHeight(RearAxle, RearRight) - RearSink;
-    const double Left = Terrain.Height(Position - Right * 1.1) - (FrontLeft + RearLeft) * 0.5;
-    const double RightHeight = Terrain.Height(Position + Right * 1.1) - (FrontRight + RearRightSink) * 0.5;
-    double Pitch = FMath::RadiansToDegrees(FMath::Atan2(Front - Back, FVector2D::Distance(FrontAxle, RearAxle)));
-    double Roll = RolledSide != 0 ? RolledSide * 78.0 :
-        FMath::RadiansToDegrees(FMath::Atan2(Left - RightHeight, 2.2));
-    double Z = (Terrain.Height(Position) - (FrontSink + RearSink) * 0.5) * 0.5 +
-        (Front + Back + Left + RightHeight) * 0.125;
-    if(!bTracked)
-    {
-        const double RearRun=FMath::Max(.5,FVector2D::DotProduct(Position-RearAxle,Forward));
-        Z=(Front*RearRun+Back*FrontSupport)/(RearRun+FrontSupport);
-    }
+    RunningGear::Plane Plane;
     if(bTracked)
     {
         const double Gauge=Tracks.IsEmpty()?1.1:FMath::Abs(Tracks[0].LateralM);
+        double Subsidence[2]{};
+        for(const auto& Track:Tracks)
+            Subsidence[Track.LateralM>0?1:0]=Track.Soil.Initialized?Track.Soil.Sink:
+                Terrain.ContactSink(Position+Right*Track.LateralM,true,LoadFraction);
         const auto Support=TrackGround::Fit([&](double X,double Y)
         {
-            const double Sink=FMath::Lerp((FrontLeft+RearLeft)*.5,(FrontRight+RearRightSink)*.5,
-                FMath::Clamp((Y/Gauge+1)*.5,0.,1.));
+            const double Sink=FMath::Lerp(Subsidence[0],Subsidence[1],FMath::Clamp((Y/Gauge+1)*.5,0.,1.));
             return Terrain.Height(Position+Forward*X+Right*Y)-Sink;
         },Kind==EMudMachine::Dozer?DozerTrackHalfContact:BeltPath.HalfStraight,
             Kind==EMudMachine::Dozer?DozerTrackRadius:BeltPath.Radius,Gauge,.305);
-        Z=Support.Height;Pitch=FMath::RadiansToDegrees(FMath::Atan(Support.Pitch));
-        if(RolledSide==0)Roll=-FMath::RadiansToDegrees(FMath::Atan(Support.Crossfall));
+        Plane={Support.Height,Support.Pitch,Support.Crossfall};
     }
-    SetActorLocationAndRotation(FVector(Position.X * 100, Position.Y * 100, Z * 100 + (RolledSide != 0 ? 115 : 0)),
-        FRotator(Pitch, Heading, Roll));
+    else Plane=WheelSupport(Terrain,Position,Heading,Articulation,true);
+    const double Pitch=FMath::RadiansToDegrees(FMath::Atan(Plane.Pitch));
+    const double Fall=RolledSide ? FMath::SmoothStep(0.,1.,RollProgress) : 0.;
+    const double Roll=FMath::Lerp(-FMath::RadiansToDegrees(FMath::Atan(Plane.Crossfall)),RolledSide*78.,Fall);
+    SetActorLocationAndRotation(FVector(Position.X*100,Position.Y*100,Plane.Height*100+115.*Fall),
+        FRotator(Pitch,Heading,Roll));
     if (RearFrame)
     {
         const FRotator Bend(0, Articulation, 0);
@@ -2350,10 +2477,25 @@ void AMudMachine::FlushTrackVisuals(const AMudTerrain& Terrain)
     for(auto& Track:Tracks) UpdateTrack(Track,&Terrain);
 }
 
+FString AMudMachine::ContactReport() const
+{
+    const TCHAR* Reason=RolledSide?TEXT("Rolled"):ContactBlock==EBlock::Ground?TEXT("Belly"):
+        ContactBlock==EBlock::Obstacle?TEXT("Obstacle"):ContactBlock==EBlock::Water?TEXT("Water"):
+        ContactBlock==EBlock::Boundary?TEXT("Boundary"):bBogged?TEXT("Bogged"):
+        DraftForceKN>AvailableKN && DriveCommand>.05?TEXT("Draft"):
+        FMath::Abs(Stability.LateralSpeed)>.05?TEXT("Sliding"):
+        FMath::Abs(Drivetrain.WheelSpeed-Speed)>.35?TEXT("Slip"):TEXT("Rolling");
+    return FString::Printf(TEXT("%s   grip %.2f   sink %.2f m   slip %+.2f m/s   pull %.1f / draft %.1f kN   belly %.2f m"),
+        Reason,Grip,AxleSink,Drivetrain.WheelSpeed-Speed,AvailableKN,DraftForceKN,BellyDepth);
+}
+
 FString AMudMachine::ToolDescription() const
 {
     if (RolledSide != 0)
         return TEXT("Rolled over | Backspace to recover");
+    if(ContactBlock==EBlock::Water)return TEXT("Too deep | Reverse and raise the road");
+    if(ContactBlock==EBlock::Ground)return TEXT("Grounded | Reverse and grade the crest");
+    if(ContactBlock==EBlock::Obstacle)return TEXT("Obstacle | Back away and reposition");
     if (bBogged)
         return TEXT("Bogged down | Ease off, then rock forwards / backwards");
     if (FMath::Abs(Drivetrain.WheelSpeed - Speed) > 1.2 && FMath::Abs(DriveCommand) > 0.35)
@@ -2361,7 +2503,7 @@ FString AMudMachine::ToolDescription() const
     switch (Kind)
     {
     case EMudMachine::Dozer:
-        if(DraftForceKN>Spec(Kind).Mass*4. && FMath::Abs(Speed)<.08 && DriveCommand>.5)
+        if(DraftForceKN>0 && DraftForceKN>=BladeContact.PullKN && FMath::Abs(Speed)<.08 && DriveCommand>.5 && !bUnload)
             return FString::Printf(TEXT("Draft %.0f kN | Raise blade for a shallower cut"),DraftForceKN);
         if (bUnload)
             return TEXT("Spreading the load");

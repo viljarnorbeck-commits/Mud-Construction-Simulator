@@ -110,10 +110,31 @@ bool AMudWorldValidation::TestDozerMechanics()
         }
         for(int I=0;I<Fleet.Num();++I){auto* M=Fleet[I];M->StopWork();M->Cargo={};M->RolledSide=0;
             M->Position=Origin+FVector2D(-65,I*9);M->UpdatePose(*Terrain);}
-        D->Position=Origin;D->Heading=0;D->Blade=0;D->BladeYaw=D->BucketTilt=0;D->UpdatePose(*Terrain);
+        D->Position=Origin;D->Heading=0;D->Blade=0;D->BladeYaw=D->BucketTilt=0;D->bGrade=false;D->UpdatePose(*Terrain);
         return true;
     };
     const auto Mass=[&](){double M=Terrain->MaterialBalance();for(auto* Machine:Fleet)M+=Machine->Cargo.Mass();return M;};
+    // Independent layer survey. Never allow a loss of one material to be
+    // cancelled by a gain in another. Relative tolerance uses handled tonnes.
+    constexpr double AbsoluteTonnes=1.e-5,RelativeTolerance=1.e-6;
+    const auto Survey=[&]()
+    {
+        Earthwork::Load Net=Terrain->MaterialDeltas();
+        for(auto* M:Fleet)Net.Receive(M->Cargo);
+        return Net;
+    };
+    double WorstAbsolute=0,WorstRelative=0;
+    const auto Conserved=[&](const Earthwork::Load& Initial,double HandledTonnes)
+    {
+        const auto Net=Survey();
+        double Error=0;
+        for(size_t I=0;I<Net.Volumes.size();++I)
+            Error+=FMath::Abs(Net.Volumes[I]-Initial.Volumes[I])*Earthwork::TonnesPerM3[I];
+        const double Fraction=Error/FMath::Max(1.,HandledTonnes);
+        WorstAbsolute=FMath::Max(WorstAbsolute,Error);
+        WorstRelative=FMath::Max(WorstRelative,Fraction);
+        return Error<AbsoluteTonnes&&Fraction<RelativeTolerance;
+    };
     if(!Prepare())return false;
     bool Geometry=true,Pins=true,Edges=true,Strokes=true,Ends=true;
     double MinLink=1e30,MaxLink=0;
@@ -145,6 +166,31 @@ bool AMudWorldValidation::TestDozerMechanics()
     }
     Geometry=Pins&&Edges&&Strokes&&Ends;
     UE_LOG(LogTemp,Display,TEXT("Dozer geometry: pins %d edges %d strokes %d rod ends %d"),Pins,Edges,Strokes,Ends);
+    // A: the very first valid stroke must not be discarded while the machine
+    // accelerates. A stationary blade alone cannot repeatedly mine its floor.
+    const auto FlatRun=[&](bool Lowered)
+    {
+        if(!Prepare(Earthwork::Material::Gravel))return false;
+        D->Blade=Lowered?-.55:DozerRig::MaxLift-D->BladeLift;
+        D->UpdatePose(*Terrain);
+        const auto Initial=Survey();
+        for(int I=0;I<120;++I)D->Work(1./60,0,0,*Terrain,Fleet);
+        const bool Idle=D->Cargo.Volume()==0;
+        double LowSpeed=0,Cut=0,Draft=0;
+        for(int I=0;I<180;++I)
+        {
+            D->Drive(1./60,1,0,false,*Terrain,Fleet);
+            D->Work(1./60,0,0,*Terrain,Fleet);
+            if(FMath::Abs(D->Speed)<=.08)LowSpeed+=D->LastWorkVolume;
+            Cut+=D->LastWorkVolume;Draft=FMath::Max(Draft,D->DraftForceKN);
+        }
+        const double Distance=D->Position.X-Origin.X;
+        const bool Balanced=Conserved(Initial,Cut*Earthwork::TonnesPerM3[static_cast<size_t>(Earthwork::Material::Gravel)]);
+        UE_LOG(LogTemp,Display,TEXT("Dozer A flat lowered %d idle %d distance %.3f m cut %.6f m3 at low speed %.6f m3 draft %.2f kN balanced %d"),
+            Lowered,Idle,Distance,Cut,LowSpeed,Draft,Balanced);
+        return Idle&&Distance>1&&Balanced&&(Lowered?(LowSpeed>Earthwork::Epsilon&&Cut>.1&&Draft>0):(Cut==0&&Draft==0));
+    };
+    const bool RaisedFlat=FlatRun(false),LoweredFlat=FlatRun(true);
     if(!Prepare())return false;
     for(double X:{12.,23.})for(double Side:{-1.,1.})
     {Earthwork::Load Heap;Heap.Add(Earthwork::Material::Soil,2);Terrain->Deposit(Origin+FVector2D(X,Side*1.1),1.1,Heap);}
@@ -175,9 +221,9 @@ bool AMudWorldValidation::TestDozerMechanics()
     };
     const double LooseCrest=BellyCrest(false),RockCrest=BellyCrest(true);
     UE_LOG(LogTemp,Display,TEXT("Dozer belly crest: loose %.3f m, intact rock %.3f m"),LooseCrest,RockCrest);
-    const auto TiltCut=[&](double Tilt)
+    const auto TiltCut=[&](double Tilt,double Yaw)
     {
-        if(!Prepare())return 0.;D->Blade=-.65;D->BucketTilt=Tilt;D->UpdatePose(*Terrain);
+        if(!Prepare())return 0.;D->Blade=-.65;D->BucketTilt=Tilt;D->BladeYaw=Yaw;D->UpdatePose(*Terrain);
         D->Work(1./60,0,0,*Terrain,Fleet);const double InitialMass=Mass();
         for(int I=0;I<600;++I){D->Drive(1./60,.6,0,false,*Terrain,Fleet);D->Work(1./60,0,0,*Terrain,Fleet);}
         const FVector2D Cross=Origin+FVector2D(4.5,0);
@@ -189,30 +235,49 @@ bool AMudWorldValidation::TestDozerMechanics()
         for(int I=0;I<600&&D->Position.X>Origin.X-4;++I){D->Drive(1./60,-.7,0,false,*Terrain,Fleet);D->Work(1./60,0,0,*Terrain,Fleet);}
         const double Backed=End-D->Position.X;
         UE_LOG(LogTemp,Display,TEXT("Dozer reverse finish: rolled %d, speed %.3f, belt %.3f, grip %.3f, water %.3f"),D->RolledSide,D->Speed,D->Drivetrain.WheelSpeed,D->Grip,D->Water);
-        UE_LOG(LogTemp,Display,TEXT("Dozer tilted cut %.0f: crossfall delta %.4f m, forward %.3f m, reversed %.3f m, mass error %.9f t"),Tilt,Difference,End-Origin.X,Backed,Mass()-InitialMass);
+        UE_LOG(LogTemp,Display,TEXT("Dozer tilted cut %.0f yaw %.0f: crossfall delta %.4f m, forward %.3f m, reversed %.3f m, mass error %.9f t"),Tilt,Yaw,Difference,End-Origin.X,Backed,Mass()-InitialMass);
         return Backed>2&&FMath::Abs(Mass()-InitialMass)<.00001?Difference:0.;
     };
-    const double TiltLeft=TiltCut(-8),TiltRight=TiltCut(8);
+    const double TiltLeft=TiltCut(-8,0),TiltRight=TiltCut(8,0);
+    bool Combined=true;
+    for(double Yaw:{-25.,25.})for(double Tilt:{-8.,8.})
+        Combined&=TiltCut(Tilt,Yaw)*FMath::Sign(Tilt)>.06;
     if(!Prepare())return false;
     Earthwork::Load Heap;Heap.Add(Earthwork::Material::Soil,3);Terrain->Deposit(Origin+FVector2D(10,0),2.3,Heap);
     const double PileBefore=Terrain->Height(Origin+FVector2D(10,0));
     D->Blade=-.55;D->UpdatePose(*Terrain);D->Work(1./60,0,0,*Terrain,Fleet);
     const double Before=Mass();double Moved=0,PeakDraft=0;
+    const auto PushSurvey=Survey();
     for(int I=0;I<900&&D->Position.X<Origin.X+22;++I)
     {
         D->Drive(1./60,1,0,false,*Terrain,Fleet);D->Work(1./60,0,0,*Terrain,Fleet);
         Moved+=D->LastWorkVolume;PeakDraft=FMath::Max(PeakDraft,D->DraftForceKN);
     }
     const double Push=D->Position.X-Origin.X,PushError=Mass()-Before;
+    const bool PushBalanced=Conserved(PushSurvey,Moved*Earthwork::TonnesPerM3[static_cast<size_t>(Earthwork::Material::Soil)]);
     const double PileDrop=PileBefore-Terrain->Height(Origin+FVector2D(10,0));
     const bool PileCut=PileDrop>.05;
     UE_LOG(LogTemp,Display,TEXT("Dozer pile centre cut: %.4f m"),PileDrop);
     if(!Prepare())return false;
     Earthwork::Load Huge;Huge.Add(Earthwork::Material::Soil,100);Terrain->Deposit(Origin+FVector2D(4,0),4,Huge);
     D->Blade=-.55;D->UpdatePose(*Terrain);D->Work(1./60,0,0,*Terrain,Fleet);
-    for(int I=0;I<300;++I)D->Drive(1./60,1,0,false,*Terrain,Fleet);
+    const auto OverloadSurvey=Survey();
+    double HeavyDraft=0;
+    for(int I=0;I<300;++I)
+    {
+        D->Drive(1./60,1,0,false,*Terrain,Fleet);D->Work(1./60,0,0,*Terrain,Fleet);
+        HeavyDraft=FMath::Max(HeavyDraft,D->DraftForceKN);
+    }
     const double Heavy=D->Position.X-Origin.X,Spin=FMath::Abs(D->Drivetrain.WheelSpeed-D->Speed);
     const double HeavySpeed=D->Speed;
+    for(int I=0;I<480&&D->Position.X>Origin.X-3;++I)
+    {
+        D->Drive(1./60,-1,0,false,*Terrain,Fleet);D->Work(1./60,1,0,*Terrain,Fleet);
+    }
+    const double Recovered=Origin.X+Heavy-D->Position.X;
+    const bool Recoverable=Recovered>1.5&&D->Cargo.Volume()<.001&&Conserved(OverloadSurvey,1.);
+    UE_LOG(LogTemp,Display,TEXT("Dozer B-C overload %.2f kN vs push %.2f kN, reversed %.3f m, recovery %d combined angles %d; worst material error %.10f t relative %.10g"),
+        HeavyDraft,PeakDraft,Recovered,Recoverable,Combined,WorstAbsolute,WorstRelative);
     const auto SideFlow=[&](double Yaw)
     {
         if(!Prepare())return 0.;D->Blade=-.55;D->BladeYaw=Yaw;D->Cargo.Add(Earthwork::Material::Soil,3);
@@ -258,7 +323,8 @@ bool AMudWorldValidation::TestDozerMechanics()
     Terrain->Pits=Pits;const bool Restored=Terrain->RestoreTerrain(Saved);
     UE_LOG(LogTemp,Display,TEXT("Dozer A-H: geometry %d (cylinder %.1f..%.1f cm), mounds %.2f m upright %d, push %.2f m moved %.2f m3 draft %.1f kN mass %.9f t, overload %.2f m slip %.2f m/s, side %.2f/%.2f m, collision %d restore %d"),
         Geometry,MinLink,MaxLink,Mounds,Upright,Push,Moved,PeakDraft,PushError,Heavy,Spin,Left,Right,Collision,Restored);
-    return Geometry&&Mounds>26&&Upright&&MoundMassKept&&LooseCrest>15&&RockCrest>0&&RockCrest<8&&TiltLeft<-.06&&TiltRight>.06&&Push>6&&Moved>.3&&PileCut&&FMath::Abs(PushError)<.00001&&Heavy<1&&
+    return RaisedFlat&&LoweredFlat&&Combined&&PushBalanced&&Recoverable&&HeavyDraft>PeakDraft&&
+        Geometry&&Mounds>26&&Upright&&MoundMassKept&&LooseCrest>15&&RockCrest>0&&RockCrest<8&&TiltLeft<-.06&&TiltRight>.06&&Push>6&&Moved>.3&&PileCut&&FMath::Abs(PushError)<.00001&&Heavy<1&&
         (Spin>1||FMath::Abs(HeavySpeed)<.05)&&
         Left<-.2&&Right>.2&&GradeHold&&Collision&&Restored;
 }

@@ -55,6 +55,61 @@ struct TrackPressure
     double Depth;
 };
 
+// Least-squares support over the actual tyre patches in chassis coordinates
+// (metres). A ridge between axles belongs to the underside collision test.
+struct Plane
+{
+    double Height=0, Pitch=0, Crossfall=0;
+    double At(double X,double Y) const {return Height+X*Pitch+Y*Crossfall;}
+};
+struct SupportFit
+{
+    double N=0,X=0,Y=0,Z=0,XX=0,YY=0,XY=0,XZ=0,YZ=0;
+    void Add(double A,double B,double H)
+    {
+        ++N; X+=A; Y+=B; Z+=H;
+        XX+=A*A; YY+=B*B; XY+=A*B; XZ+=A*H; YZ+=B*H;
+    }
+    Plane Solve() const
+    {
+        if(N<1)return {};
+        const double A=XX-X*X/N, B=YY-Y*Y/N, C=XY-X*Y/N;
+        const double D=XZ-X*Z/N, E=YZ-Y*Z/N, Det=A*B-C*C;
+        if(Det<1.e-9)return {Z/N,0,0};
+        const double Pitch=(D*B-E*C)/Det, Cross=(E*A-D*C)/Det;
+        return {(Z-X*Pitch-Y*Cross)/N,Pitch,Cross};
+    }
+};
+
+struct Balance
+{
+    // Signed lateral demand relative to the available normal acceleration.
+    // Positive means load transfer to the right. Turning right loads the left.
+    double Demand=0, Utilization=0, LateralSpeed=0, Exposure=0;
+    int Advance(double Cross,double Grip,double Centripetal,double Height,
+                double Offset,double HalfSpan,double Dt)
+    {
+        const double Normal=9.81/std::sqrt(1.+Cross*Cross);
+        Demand=-Cross-Centripetal/Normal;
+        const double Limit=std::max(.02,Grip);
+        const double Free=LateralSpeed+Demand*Normal*Dt;
+        LateralSpeed=std::copysign(std::max(0.,std::abs(Free)-Limit*Normal*Dt),Free);
+        LateralSpeed/=1.+Dt*std::abs(LateralSpeed)*.45;
+        // Slipping releases lateral reaction. A raised body has a longer lever.
+        Utilization=(Offset+Height*std::clamp(Demand,-Limit,Limit))/std::max(.5,HalfSpan);
+        if(std::abs(Utilization)>1.)
+            Exposure=std::clamp(Exposure+Dt*Utilization,-.35,.35);
+        else Exposure=std::copysign(std::max(0.,std::abs(Exposure)-2.*Dt),Exposure);
+        return std::abs(Exposure)>=.28?(Exposure>0?1:-1):0;
+    }
+    double LongitudinalGrip(double Grip) const
+    {
+        // A sliding tyre cannot simultaneously provide full traction.
+        const double Side=std::min(std::abs(Demand),.98*Grip);
+        return std::sqrt(std::max(0.,Grip*Grip-Side*Side));
+    }
+};
+
 struct SoilContact
 {
     double Sink = 0;
@@ -119,11 +174,16 @@ struct SoilDrivetrain
             FreeWheel = 0;
         // Implicit coupling of wheel inertia and chassis mass keeps grip stable at small slip.
         const double Coupling = 0.035 + Dt * (1.0 + 1.0 / WheelInertia);
-        const double RequestedTraction = Brake ? -Speed / Dt - Downhill : (FreeWheel - Speed) / Coupling;
+        // Both available brake torque and adhesion constrain stopping. With
+        // the same brakes a full vehicle cannot stop as quickly on hard ground.
+        const double BrakeLimit=(Tracked?7.2:6.5)*std::sqrt(std::clamp(MassRatio,.1,1.));
+        const double RequestedTraction = Brake ? std::clamp(-Speed / Dt - Downhill,-BrakeLimit,BrakeLimit)
+                                               : (FreeWheel - Speed) / Coupling;
         const double Traction = std::clamp(RequestedTraction, -Friction, Friction);
-        WheelSpeed = Brake ? 0 : FreeWheel - Traction * Dt / WheelInertia;
         const double FreeSpeed = Speed + (Traction + Downhill) * Dt;
-        return std::copysign(std::max(0.0, std::abs(FreeSpeed) - Resistance * Dt), FreeSpeed);
+        const double Next=std::copysign(std::max(0.0, std::abs(FreeSpeed) - Resistance * Dt), FreeSpeed);
+        WheelSpeed = Brake ? (BrakeLimit<=Friction ? Next : 0.) : FreeWheel - Traction * Dt / WheelInertia;
+        return Next;
     }
 };
 

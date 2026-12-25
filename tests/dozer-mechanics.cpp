@@ -40,6 +40,12 @@ static double PanelBack(double Z,double Y)
 }
 int main()
 {
+    static_assert(StripWidth*StripCount>3.43999 && StripWidth*StripCount<3.44001);
+    for(int I=0;I<StripCount;++I)
+    {
+        const auto A=StripEdge(I),B=StripEdge(StripCount-1-I);
+        assert(std::abs(A.X-B.X)<1e-10 && std::abs(A.Y+B.Y)<1e-10 && A.Z==B.Z);
+    }
     int Poses=0;
     double MinGap=1.e6;
     for(double Lift=MinLift;Lift<=MaxLift+.001;Lift+=.07)for(double Yaw=-25;Yaw<=25;Yaw+=1)for(double Tilt=-8;Tilt<=8;Tilt+=1)
@@ -107,6 +113,66 @@ int main()
     const double Huge=DraftKN(Earthwork::Material::Soil,.1,3.44,1.5,12,0);
     assert(Light>0&&Deep>Light*2&&Huge>19*4.8);
     assert(DraftKN(Earthwork::Material::Rock,.1,3.44,.6,1,0)>Deep);
+    const Earthwork::Layer Loose{Earthwork::Material::Soil,1,0,true};
+    const Earthwork::Layer Packed{Earthwork::Material::Soil,1,.85,true};
+    const Earthwork::Layer Fixed{Earthwork::Material::Rock,1,0,false};
+    const Earthwork::Layer Stone{Earthwork::Material::Rock,1,0,true};
+    assert(StripDraftKN(Packed,.2,.3,25)>StripDraftKN(Loose,.2,.3,25));
+    assert(StripDraftKN(Fixed,.2,.15,0)>StripDraftKN(Stone,.2,.15,0));
+    assert(StripDraftKN(Fixed,.2,-.01,0)==0);
+    // The drivetrain can stall before the first cut. Pressure must mobilise
+    // some loose material once, with a finite, frame-rate independent limit.
+    constexpr double Dt=1./60;
+    assert(CutBudget(Dt,0,0)==0 && CutBudget(Dt,-.02,0)==0);
+    assert(CutBudget(Dt,.03*Dt,0)>Earthwork::Epsilon);
+    double Pressed=0;
+    for(int Hz:{30,60,120})
+    {
+        BladeContact Face;
+        const double Step=1./Hz;
+        assert(Face.Press(Step,0,105)==0);
+        Face.PullKN=85;
+        assert(Face.Press(Step,0,Huge)==0);
+        assert(Face.Press(Step,-.01,105)==0);
+        Face.WedgeKN=86;
+        assert(Face.Press(Step,0,105)==0);
+        Face.WedgeKN=0;
+        double Displaced=0;
+        for(int I=0;I<Hz*12;++I)
+            Displaced+=StripCount*CutBudget(Step,0,Face.Press(Step,0,105));
+        assert(Displaced>.2&&Displaced<.61&&Face.Press(Step,0,105)==0);
+        if(Pressed>0)assert(std::abs(Displaced-Pressed)<1e-9);
+        Pressed=Displaced;
+        Face.PullKN=0;Face.Press(Step,0,105);Face.PullKN=85;
+        assert(Face.Press(Step,0,105)==0); // throttle cycling cannot excavate
+        Face.Press(Step,.02,105);
+        assert(Face.Press(Step,0,105)>0);
+    }
+    // Reproduce a locked blade with slightly more passive resistance than
+    // available pull. Releasing loose volume lowers the face pressure and
+    // should restore motion without reducing the drivetrain force limit.
+    const auto Breakaway=[Dt](bool Yield)
+    {
+        RunningGear::SoilDrivetrain Gear;
+        BladeContact Face;
+        double V=0,Position=0,Depth=.85;
+        for(int I=0;I<180;++I)
+        {
+            const double Draft=DraftKN(Earthwork::Material::Soil,.1,3.44,Depth,0,0);
+            Face.PullKN=19*Gear.EnginePull(1,true);
+            V=Gear.Advance(V,1,2.35,.85,0,.405,1,0,true,false,Dt,Draft/19);
+            const double Motion=V*Dt;
+            Position+=Motion;
+            const double Stroke=Yield?Face.Press(Dt,Motion,Draft):0;
+            const double Cut=StripCount*CutBudget(Dt,Motion,Stroke);
+            Depth=std::max(0.,Depth-Cut/3.44);
+        }
+        return Position;
+    };
+    const double Locked=Breakaway(false),Released=Breakaway(true);
+    std::cout<<"Blade on loose bank: rigid "<<Locked<<" m, yielding "<<Released
+        <<" m; finite press "<<Pressed<<" m3 at 30/60/120 Hz\n";
+    assert(Locked<1e-6&&Released>.5);
     RunningGear::SoilDrivetrain Small,Large,Dry;double SpeedSmall=0,SpeedLarge=0,SpeedDry=0;
     for(int I=0;I<600;++I) {
         SpeedSmall=Small.Advance(SpeedSmall,1,2.35,.85,0,.405,1,0,true,false,1./60,Light/19);

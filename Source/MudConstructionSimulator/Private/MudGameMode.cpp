@@ -53,7 +53,7 @@ namespace
 {
 using namespace Earthwork;
 constexpr double DeliveryFraction = 0.75;
-constexpr double FixedStep = 1.0 / 60.0;
+constexpr double FixedStep = MachineMotion::StepClock::Interval;
 const FVector2D ParkingOffsets[] = {{-5, -10.5}, {-4, -3.5}, {7, 10.5}, {8, 18}, {-10, 12}};
 constexpr int32 LegacyVehicleCount = static_cast<int32>(EMudMachine::Loader);
 constexpr int32 SaveVersion = 3;
@@ -686,6 +686,7 @@ void AMudOperator::BeginPlay()
         return;
     }
     ProfileWorldId=Terrain->GetWorldId();
+    bContactDebug=FParse::Param(FCommandLine::Get(),TEXT("MudContactDebug"));
     if(FParse::Param(FCommandLine::Get(),TEXT("MudSoilLab")))ProfileWorldId.RemoveFromEnd(TEXT("-soil-lab"));
     if(ProfileWorldId.IsEmpty())ProfileWorldId=TEXT("Default");
     OnFoot = XY(Terrain->Start);
@@ -718,6 +719,17 @@ void AMudOperator::BeginPlay()
     {
         bInitializeFailed=true; // The diagnostic actor owns the simulation; no player autosave is armed.
         auto* Validation=GetWorld()->SpawnActor<AMudWorldValidation>();Validation->Initialize(Terrain);
+        return;
+    }
+    if (FParse::Param(FCommandLine::Get(), TEXT("MudDynamicsValidation")))
+    {
+        bProtectSave=true;
+        const bool Passed=VerifyMachineDynamics();
+        bInitializeFailed=true;
+        FString Report;
+        if(FParse::Value(FCommandLine::Get(),TEXT("MudSmokeReport="),Report))
+            FFileHelper::SaveStringToFile(Passed?TEXT("passed"):TEXT("failed"),*Report);
+        FPlatformMisc::RequestExitWithStatus(false,Passed?0:1);
         return;
     }
     if (FParse::Param(FCommandLine::Get(), TEXT("MudCrossingValidation")))
@@ -893,11 +905,9 @@ void AMudOperator::Tick(float Dt)
         ReviewLighting();
     }
     if(!SurveyDir.IsEmpty()) SurveyInput();
-    const double FrameStep = FMath::Min(0.12, static_cast<double>(Dt));
+    const double FrameStep = FMath::Min(0.25, static_cast<double>(Dt));
     if (FrameStep > 0)
     {
-        // Keep large frame times within the terrain solver's step size and advance on every rendered frame.
-        const int32 Substeps = FMath::CeilToInt(FrameStep / (FixedStep + 0.0001));
         const double MouseScale = MachineMotion::MouseValveScale(FrameStep);
         FVector2D Hydraulics(VerticalTap.Resolve(HydraulicA, FrameStep), HorizontalTap.Resolve(HydraulicB, FrameStep));
         MachineMotion::HydraulicInput Direct{
@@ -930,8 +940,8 @@ void AMudOperator::Tick(float Dt)
         // Upload the two instance buffers once, after the last substep.
         auto* Driven=GetMachine();
         if(Driven) Driven->DeferTrackVisuals();
-        for (int32 Index = 0; Index < Substeps; ++Index)
-            Step(FrameStep / Substeps, Hydraulics, Direct);
+        Clock.Advance(FrameStep,{Throttle,Steering,Hydraulics.X,Hydraulics.Y,Direct,bBrake},
+            [this](double Interval,const MachineMotion::Controls& Controls){ Step(Interval,Controls); });
         if(Driven) Driven->FlushTrackVisuals(*Terrain);
         MouseHydraulics = {};
     }
@@ -957,7 +967,7 @@ void AMudOperator::Tick(float Dt)
         UpdateBenchmark();
 }
 
-void AMudOperator::Step(double Dt, const FVector2D& Hydraulics, const MachineMotion::HydraulicInput& Direct)
+void AMudOperator::Step(double Dt, const MachineMotion::Controls& Controls)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(MudSimulationStep);
     Terrain->AdvancePours(Dt);
@@ -965,11 +975,11 @@ void AMudOperator::Step(double Dt, const FVector2D& Hydraulics, const MachineMot
     auto* Machine = GetMachine();
     if (Machine)
     {
-        if (Throttle < -0.1)
+        if (Controls.Throttle < -0.1)
             bCruise = false;
-        const double Command = bCruise && FMath::Abs(Throttle) < 0.1 ? Cruise : Throttle;
-        Machine->Drive(Dt, Command, Steering, bBrake, *Terrain, Fleet);
-        Machine->Work(Dt, Hydraulics.X, Hydraulics.Y, *Terrain, Fleet, Direct);
+        const double Command = bCruise && FMath::Abs(Controls.Throttle) < 0.1 ? Cruise : Controls.Throttle;
+        Machine->Drive(Dt, Command, Controls.Steering, Controls.Brake, *Terrain, Fleet);
+        Machine->Work(Dt, Controls.A, Controls.B, *Terrain, Fleet, Controls.Direct);
     }
     else
         StepOnFoot(Dt);
@@ -980,7 +990,8 @@ void AMudOperator::Step(double Dt, const FVector2D& Hydraulics, const MachineMot
         if (Other == Machine)
             continue;
         Other->AgeFinish(Dt);
-        if (Other->IsTipping())
+        if(Other->RolledSide) Other->FinishRollover(Dt,*Terrain);
+        else if (Other->IsTipping())
             Other->Work(Dt, 0, 0, *Terrain, Fleet);
     }
     if (Machine && bDepotLoad)
@@ -1043,6 +1054,7 @@ void AMudOperator::Step(double Dt, const FVector2D& Hydraulics, const MachineMot
 
 void AMudOperator::ResetMachineView()
 {
+    Clock={};
     const auto* Machine=GetMachine();
     if(!Machine) return;
     const bool Excavator=Machine->Kind==EMudMachine::Excavator;
@@ -1446,6 +1458,7 @@ void AMudOperator::Recover()
 
     Machine->StopWork();
     Machine->Position = Destination;
+    Clock={};
     Machine->Heading = 0;
     Machine->RolledSide = 0;
     Machine->Boom = Machine->Kind == EMudMachine::Loader ? 5 : 15;
@@ -1574,6 +1587,26 @@ bool AMudOperator::WriteProgress() const
         Row->SetNumberField(TEXT("loadX"),Machine->BedImpact.X);
         Row->SetNumberField(TEXT("loadY"),Machine->BedImpact.Y);
         Row->SetNumberField(TEXT("rolled"), Machine->RolledSide);
+        // Optional extension keeps the existing v3 save and profile namespace.
+        if(Machine->TipBed || Machine->RolledSide || Machine->Kind==EMudMachine::Dozer)
+        {
+            const auto State=MakeShared<FJsonObject>();
+            State->SetNumberField(TEXT("version"),1);
+            State->SetNumberField(TEXT("rollProgress"),Machine->RollProgress);
+            State->SetNumberField(TEXT("bed"),Machine->Bed.Angle);
+            State->SetNumberField(TEXT("target"),Machine->Bed.ManualTarget);
+            State->SetBoolField(TEXT("manual"),Machine->Bed.Manual);
+            State->SetBoolField(TEXT("tipping"),Machine->bUnload);
+            if(Machine->Kind==EMudMachine::Dozer)
+            {
+                State->SetNumberField(TEXT("lift"),Machine->BladeLift);
+                State->SetNumberField(TEXT("compression"),Machine->BladeContact.Compressed);
+                State->SetBoolField(TEXT("autoGrade"),Machine->bTool);
+                State->SetBoolField(TEXT("level"),Machine->bGrade);
+                if(Machine->BladeDatum.IsSet())State->SetNumberField(TEXT("datum"),Machine->BladeDatum.GetValue());
+            }
+            Row->SetObjectField(TEXT("motion"),State);
+        }
         TArray<TSharedPtr<FJsonValue>> Cargo;
         for (const double Volume : Machine->Cargo.Volumes)
             Cargo.Add(MakeShared<FJsonValueNumber>(Volume));
@@ -1641,6 +1674,12 @@ bool AMudOperator::RestoreProgress()
         FVector2D XY;
         double Heading, Articulation, Boom, Stick, Curl, BucketTilt, Swing, Blade, BladeYaw;
         int32 RolledSide;
+        double RollProgress=1.;
+        MachineMotion::TipControl Bed{};
+        bool Tipping=false;
+        double Lift=.67,Compression=0;
+        bool AutoGrade=false, Level=false;
+        TOptional<double> Datum;
         Earthwork::Load Cargo;
         MachineFinish::State Finish{};
         bool bWorkLights = false;
@@ -1699,6 +1738,39 @@ bool AMudOperator::RestoreProgress()
         if ((*Row)->HasField(TEXT("bladeYaw")) && (!(*Row)->TryGetNumberField(TEXT("bladeYaw"), Entry.BladeYaw) ||
             !FMath::IsFinite(Entry.BladeYaw) || FMath::Abs(Entry.BladeYaw) > 25))
             return false;
+        if((*Row)->HasField(TEXT("motion")))
+        {
+            const TSharedPtr<FJsonObject>* State=nullptr;
+            int32 Revision=0;
+            if(!(*Row)->TryGetObjectField(TEXT("motion"),State) ||
+               !(*State)->TryGetNumberField(TEXT("version"),Revision) || Revision!=1 ||
+               !(*State)->TryGetNumberField(TEXT("rollProgress"),Entry.RollProgress) ||
+               !(*State)->TryGetNumberField(TEXT("bed"),Entry.Bed.Angle) ||
+               !(*State)->TryGetNumberField(TEXT("target"),Entry.Bed.ManualTarget) ||
+               !(*State)->TryGetBoolField(TEXT("manual"),Entry.Bed.Manual) ||
+               !(*State)->TryGetBoolField(TEXT("tipping"),Entry.Tipping) ||
+               !FMath::IsWithinInclusive(Entry.RollProgress,0.,1.) ||
+               !FMath::IsWithinInclusive(Entry.Bed.Angle,0.,51.) ||
+               !FMath::IsWithinInclusive(Entry.Bed.ManualTarget,0.,51.) ||
+               (!Fleet[Id]->TipBed && (Entry.Bed.Angle>0 || Entry.Bed.Manual ||
+                   (Entry.Tipping && Fleet[Id]->Kind!=EMudMachine::Dozer))))
+            { Notify(TEXT("Invalid vehicle motion data.")); return false; }
+            if(Fleet[Id]->Kind==EMudMachine::Dozer)
+            {
+                if(!(*State)->TryGetNumberField(TEXT("lift"),Entry.Lift) ||
+                   !FMath::IsWithinInclusive(Entry.Lift,DozerRig::MinLift-1.e-6,DozerRig::MaxLift+1.e-6) ||
+                   !(*State)->TryGetNumberField(TEXT("compression"),Entry.Compression) ||
+                   !FMath::IsWithinInclusive(Entry.Compression,0.,.160001) ||
+                   !(*State)->TryGetBoolField(TEXT("autoGrade"),Entry.AutoGrade) ||
+                   !(*State)->TryGetBoolField(TEXT("level"),Entry.Level))return false;
+                double Ref=0;
+                if((*State)->HasField(TEXT("datum")))
+                {
+                    if(!(*State)->TryGetNumberField(TEXT("datum"),Ref)||!FMath::IsFinite(Ref))return false;
+                    Entry.Datum=Ref;
+                }
+            }
+        }
         Machines.Add(Entry);
     }
     if (Version == 2)
@@ -1739,13 +1811,22 @@ bool AMudOperator::RestoreProgress()
         Machine->RestoreFinish(Entry.Finish);
         Machine->SetWorkLights(Entry.bWorkLights);
         Machine->StopWork();
+        Machine->RollProgress=Entry.RolledSide?Entry.RollProgress:0.;
+        Machine->Bed=Entry.Bed;
+        Machine->bUnload=Entry.Tipping;
         Machine->RestoreArticulation(Entry.Articulation);
-        Machine->bOtherGroup = Machine->bGrade = false;
+        Machine->bOtherGroup=false;
+        Machine->BladeLift=Entry.Lift;
+        Machine->BladeDatum=Entry.Datum;
+        Machine->BladeContact.Compressed=Entry.Compression;
+        Machine->bTool=Entry.AutoGrade;
+        Machine->bGrade=Entry.Level;
         Machine->UpdatePose(*Terrain);
     }
     if (Chosen == INDEX_NONE && bCab)
         SwitchCamera();
     Active = Chosen;
+    Clock={};
     OnFoot = Foot;
     ResetFootMotion(FMath::IsFinite(SavedFacing) ? SavedFacing : LookYaw);
     if (!GetMachine())
@@ -1840,6 +1921,7 @@ void AMudOperator::SetupPlayerInputComponent(UInputComponent* Input)
     Input->BindAction(TEXT("Swap"), IE_Pressed, this, &AMudOperator::SwapVehicle);
     Input->BindAction(TEXT("Camera"), IE_Pressed, this, &AMudOperator::SwitchCamera);
     Input->BindAction(TEXT("WorkLights"), IE_Pressed, this, &AMudOperator::ToggleWorkLights);
+    Input->BindAction(TEXT("ContactDebug"), IE_Pressed, this, &AMudOperator::ToggleContactDebug);
     Input->BindAction(TEXT("Map"), IE_Pressed, this, &AMudOperator::SwitchMap);
     Input->BindAction(TEXT("Help"), IE_Pressed, this, &AMudOperator::SwitchHelp);
     Input->BindAction(TEXT("PadHydraulics"), IE_Pressed, this, &AMudOperator::PadHydraulicsOn);
@@ -1993,6 +2075,16 @@ void AMudHUD::DrawHUD()
     if (Machine)
     {
         const auto Status = Operator->StatusText();
+        if(Operator->bContactDebug)
+        {
+            const float Top=bInCab&&!Operator->bShowMap?22.f:110.f;
+            Rect(Panel,22,Top,600,56);
+            Label(Machine->ContactReport(),Gold,34,Top+8,.94);
+            const FVector Edge=Machine->ToolPoint();
+            Label(FString::Printf(TEXT("Edge %+.3f m    moved %.5f m3/step    load %.2f t    bed %.1f deg"),
+                Edge.Z-Terrain->Height(FVector2D(Edge)),Machine->GetLastWorkVolume(),
+                Machine->Cargo.Mass(),Machine->BedAngle()),Text,34,Top+30,.91);
+        }
         if (bInCab && !Operator->bShowMap)
         {
             Rect(Panel, 22, H - 88, 295, 66);

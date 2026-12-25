@@ -22,7 +22,7 @@ inline Earthwork::Load DisplaceBelow(Earthwork::Column& Column,double Floor,doub
         const auto Top=Column.Layers.back();
         if(Top.Type==Earthwork::Material::Rock&&!Top.Loose)break;
         const double Cost=ShearWork(Top,Wet);
-        const double Volume=std::min({Top.Volume,(Column.Height()-Floor)/Top.BulkFactor(),WorkKJ/Cost});
+        const double Volume=std::min({Top.Volume,(Column.Height()-Floor)*Column.Area/Top.BulkFactor(),WorkKJ/Cost});
         const auto Cut=Column.Cut(Volume);Result.Receive(Cut);WorkKJ=std::max(0.,WorkKJ-Cut.Volume()*Cost);
         if(Cut.Volume()<Earthwork::Epsilon)break;
     }

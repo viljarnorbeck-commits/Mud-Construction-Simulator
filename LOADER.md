@@ -20,16 +20,30 @@ datum, against approximately 2.59 m truck and 2.38 m dumper rims. Approach a hau
 sideways with its bed lowered, lift fully, roll forward into dump, then reverse.
 Ground slope, rut sinkage and vehicle roll affect actual clearance.
 
-Material now leaves buckets as the existing mass-bearing ballistic pour packets.
-Swept collision handles the bed floor and walls in its current transform. Received
-material joins the existing per-material cargo, axle load, rendering and save data.
-An overflowing or raised bed sheds the remainder back into the terrain solver.
-The saved falling-load schema is unchanged, and receivers register at spawn in the
-ordinary world as well as diagnostics. The visible small spill particles remain
-decorative; mass lives only in cargo, pour packets and soil columns.
+The loader samples 13 points across its cutting edge. Penetration, bucket pitch,
+forward lip travel and free capacity limit each bite. Rolling back can finish a
+bite while the wheels have stopped. Holding the lip still or filling the bucket
+stops excavation. The excavator measures tooth travel into its mouth when the
+stick pulls or the bucket curls. Lowering its boom alone does not collect soil.
 
-Verification: `tools/run-physics-tests.sh` checks the entire linkage workspace and
-ram envelopes; `tools/start-loader-validation.ps1` drives the production loader
-through digging, rollback, reverse, haul, side approach and loading both haulers
-in the normal world. It also checks retained cargo, airborne save/restore,
-overflow and mass balance. This diagnostic never loads or overwrites user saves.
+Material leaves the moving lip in ballistic packets. Collision sweeps from the
+previous bed frame to the current one and accounts for wall velocity. Received
+material joins the per-material cargo, axle load, rendering and save data.
+The tailgate opens as the bed rises. Discharge depends on the liner's pitch
+relative to gravity, fill fraction, moisture and the mixture's properties.
+If a shallow tilt leaves a residue, raise the bed further. Overflow and runoff
+remain in the same packet ledger until they land. Small spray particles are
+decorative. The falling-load save format is unchanged.
+
+`tools/run-physics-tests.sh` checks the linkage, ram envelopes, intake limits
+and mixed-load discharge. `tools/start-loader-validation.ps1` runs the following
+scenarios in the normal world without loading or overwriting user saves.
+
+- E lowers the excavator into contact, holds it and digs from a stationary chassis.
+- F scoops from a pile, backs clear, loads both haulers in turn and drives each
+  under load before tipping. It checks clearance, retention, deposition, moving
+  wall contact, airborne save/restore, capture in motion and overflow.
+
+E and F compare per-material inventories across the ground, airborne packets and
+vehicles. The sum of absolute mass errors must stay below 0.00001 tonnes and
+below one millionth of the transferred payload mass.

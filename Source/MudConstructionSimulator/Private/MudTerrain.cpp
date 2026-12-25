@@ -476,6 +476,17 @@ Earthwork::Material AMudTerrain::Surface(FVector2D XY) const
     return bSoilLab || !WorldId.IsEmpty() ? OriginalColumn(Index(X, Y)).Surface() : Material::Soil;
 }
 
+Earthwork::Layer AMudTerrain::SurfaceLayer(FVector2D XY) const
+{
+    const int32 Cell=Index(FMath::Clamp(FMath::RoundToInt(XY.X),0,Samples-1),
+        FMath::Clamp(FMath::RoundToInt(XY.Y),0,Samples-1));
+    const Layer Fixed{Material::Rock,0.,0.,false};
+    if(const auto* Edited=Changed.Find(Cell))
+        return Edited->Layers.empty()?Fixed:Edited->Layers.back();
+    const auto OriginalSoil=OriginalColumn(Cell);
+    return OriginalSoil.Layers.empty()?Fixed:OriginalSoil.Layers.back();
+}
+
 double AMudTerrain::AggregateCover(int32 Cell) const
 {
     double Cover = 0;
@@ -575,14 +586,14 @@ Earthwork::Column& AMudTerrain::Edit(int32 Cell)
     return Changed.Add(Cell, OriginalColumn(Cell));
 }
 
-void AMudTerrain::UpdateCell(int32 Cell, double WorkDelta)
+void AMudTerrain::UpdateCell(int32 Cell, double WorkDelta, bool bWake)
 {
     const double Balance = Changed[Cell].Mass() - OriginalColumn(Cell).Mass();
     MassDelta += Balance - AccountedMass.FindRef(Cell);
     AccountedMass.Add(Cell, Balance);
     Heights[Cell] = Changed[Cell].Height();
     if(Heights[Cell]<Original[Cell]-.35)UpdateTreeSupport(Cell);
-    SoilFlow.WakeArea(Cell);
+    if (bWake) SoilFlow.WakeArea(Cell);
     if (FMath::Abs(WorkDelta) > Epsilon)
     {
         const double Blend = 1.0 - FMath::Exp(-FMath::Abs(WorkDelta) * 16.0);
@@ -667,6 +678,8 @@ Earthwork::Load AMudTerrain::Excavate(FVector2D XY, double Radius, double Amount
 TArray<TPair<int32, double>> AMudTerrain::ToolFootprint(FVector2D XY, FVector2D Across, FVector2D Reach, bool bBladePass) const
 {
     TArray<TPair<int32, double>> Result;
+    if (Reach.X<=0. || Reach.Y<=0. || Across.IsNearlyZero()) return Result;
+    Across.Normalize();
     const FVector2D Along(Across.Y, -Across.X);
     const double Radius = bBladePass ? Reach.Size()+.71 : FMath::Max(Reach.X, Reach.Y);
     for (int32 Cell : Cells(XY, Radius))
@@ -697,8 +710,9 @@ Earthwork::Load AMudTerrain::CutPass(FVector2D XY, FVector2D Across, FVector2D R
     FVector2D Slopes, bool bBladePass)
 {
     Load Result;
-    if (Amount <= Epsilon)
+    if (Amount <= 0.)
         return Result;
+    Across.Normalize();
     const auto Area = ToolFootprint(XY, Across, Reach, bBladePass);
     const FVector2D Along(Across.Y, -Across.X);
     const auto CutDepth = [&](int32 Cell)
@@ -709,21 +723,31 @@ Earthwork::Load AMudTerrain::CutPass(FVector2D XY, FVector2D Across, FVector2D R
         return Heights[Cell] - CutPlane;
     };
     double TotalWeight = 0;
-    for (const auto& Sample : Area)
-        if (CutDepth(Sample.Key) > Epsilon)
-            TotalWeight += Sample.Value;
-    if (TotalWeight <= Epsilon)
-        return Result;
+    TArray<TPair<int32,double>,TInlineAllocator<24>> Contact;
     for (const auto& Sample : Area)
     {
+        const double Depth=CutDepth(Sample.Key);
+        if(Depth<=Epsilon)continue;
+        const Layer Top=SurfaceLayer({double(Sample.Key%Samples),double(Sample.Key/Samples)});
+        if (bBladePass && Top.IsFixed()) continue;
+        // A grazing tooth gets less of the finite swept volume than the
+        // immersed side. Deep cuts share the budget across their full width.
+        const double Weight=Sample.Value*(bBladePass?FMath::SmoothStep(0.,.10,Depth):1.);
+        const double Resistance=Properties(Top.Type).DigResistance*(1.+.45*Top.Packing);
+        Contact.Emplace(Sample.Key,Weight/FMath::Max(1.,Resistance));
+        TotalWeight+=Weight;
+    }
+    if (TotalWeight <= Epsilon)
+        return Result;
+    for (const auto& Sample : Contact)
+    {
         const int32 Cell = Sample.Key;
-        const double Resistance = Properties(Surface(FVector2D(Cell % Samples, Cell / Samples))).DigResistance;
-        const double Cut = Amount * Sample.Value / TotalWeight / FMath::Max(1.0, Resistance);
-        if (Cut <= Epsilon)
+        const double Cut = Amount * Sample.Value / TotalWeight;
+        if (Cut <= 0.)
             continue;
-        const Load Removed = Edit(Cell).CutToHeight(Heights[Cell] - CutDepth(Cell), Cut);
+        const Load Removed = Edit(Cell).CutToHeight(Heights[Cell] - CutDepth(Cell), Cut, bBladePass);
         Result.Receive(Removed);
-        if (Removed.Volume() > Epsilon)
+        if (Removed.Volume() > 0.)
             UpdateCell(Cell, -Removed.Volume());
     }
     return Result;
@@ -783,7 +807,8 @@ void AMudTerrain::Deposit(FVector2D XY, double Radius, const Earthwork::Load& Lo
     ApplyFill(Area, Load);
 }
 
-void AMudTerrain::Pour(FVector Origin, FVector Direction, double Radius, const Earthwork::Load& Load, double Moisture, double FlowVariation)
+void AMudTerrain::Pour(FVector Origin, FVector Direction, double Radius, const Earthwork::Load& Load,
+    double Moisture, double FlowVariation, FVector OutletVelocity)
 {
     if (Load.Volume() <= 0) return;
     const auto Kind=Load.DominantMaterial();
@@ -791,7 +816,7 @@ void AMudTerrain::Pour(FVector Origin, FVector Direction, double Radius, const E
     const double Variation=FlowVariation*(1.-Wet*.6);
     const FVector Velocity=Direction.GetSafeNormal2D()*((Kind==Material::Soil?.79:1.15)+.25*Variation)
         -FVector(0,0,1.3+.38*Variation);
-    Pours.Add({Origin,Velocity,Radius,Load,Wet});
+    Pours.Add({Origin,Velocity+OutletVelocity,Radius,Load,Wet});
 }
 
 void AMudTerrain::LandPour(FVector2D Contact, FPour& Pour)
@@ -825,7 +850,6 @@ void AMudTerrain::AdvancePours(double Dt)
         for (int32 Step = 0; Step < Steps; ++Step) AdvancePours(Dt / Steps);
         return;
     }
-    if(Pours.IsEmpty()) return;
     const FVector Gravity(0, 0, -9.81);
     for (int32 Index = Pours.Num() - 1; Index >= 0; --Index)
     {
@@ -835,9 +859,9 @@ void AMudTerrain::AdvancePours(double Dt)
         Portion.Velocity += Gravity * Dt;
         bool bBedImpact = false;
         for (const auto& Receiver : MaterialReceivers)
-            if (Receiver.IsValid() && Receiver->InterceptMaterial(Previous, Next, Portion.Velocity, Portion.Mass, true, Portion.Wet))
+            if (Receiver.IsValid() && Receiver->InterceptMaterial(Previous, Next, Portion.Velocity, Portion.Mass, true, Portion.Wet, Dt))
             { bBedImpact = true; break; }
-        if (Portion.Mass.Volume() <= Epsilon)
+        if (Portion.Mass.Volume() <= 0.)
         {
             Pours.RemoveAtSwap(Index, 1, EAllowShrinking::No);
             continue;
@@ -880,10 +904,13 @@ void AMudTerrain::AdvanceSoil(double Dt)
     TRACE_CPUPROFILER_EVENT_SCOPE(MudSoilFlow);
     if (!SoilFlow.ActiveCells()) { SoilStepMilliseconds = 0; return; }
     const double Started = FPlatformTime::Seconds();
-    SoilFlow.Step(Dt, 768,
+    SoilFlow.StepSparse(Dt, 768,
         [this](int32 Cell) -> Earthwork::Column& { return Edit(Cell); },
         [this](int32 Cell) { return Wetness(FVector2D(Cell % Samples, Cell / Samples)); },
-        [this](int32 Cell) { UpdateCell(Cell); },SettledBed.GetData());
+        [this](int32 Cell) { UpdateCell(Cell,0.,false); },
+        [this](int32 Cell) { return double(Heights[Cell]); },
+        [this](int32 Cell) { return SurfaceLayer(FVector2D(Cell%Samples,Cell/Samples)); },
+        SettledBed.GetData(),1.);
     SoilStepMilliseconds = (FPlatformTime::Seconds() - Started) * 1000;
 }
 
@@ -892,6 +919,21 @@ double AMudTerrain::MaterialBalance() const
     double Result = MassDelta;
     for (const auto& Pour : Pours) Result += Pour.Mass.Mass();
     return Result;
+}
+
+Earthwork::Load AMudTerrain::MaterialDeltas() const
+{
+    // Recount from actual layers independently of the incremental mass
+    // counter so missing UpdateCell calls cannot mask a transfer error.
+    Load Net;
+    for (const auto& Entry : Changed)
+    {
+        const auto Baseline=OriginalColumn(Entry.Key);
+        for(const auto& L:Baseline.Layers) Net.Add(L.Type,-L.Volume);
+        for(const auto& L:Entry.Value.Layers) Net.Add(L.Type,L.Volume);
+    }
+    for(const auto& Portion:Pours) Net.Receive(Portion.Mass);
+    return Net;
 }
 
 double AMudTerrain::MaterialVolumeBalance() const
@@ -976,11 +1018,11 @@ double AMudTerrain::YieldBody(FVector2D Center,FVector2D Across,FVector2D Reach,
         double Share=Budget*Contact.Value/FMath::Max(Epsilon,Total),Left=Share;
         const auto Cut=SoilDraft::DisplaceBelow(Edit(Cell),Floor,Wetness(XY),Left);
         Displaced.Receive(Cut);Used+=Share-Left;
-        if(Cut.Volume()>Epsilon)UpdateCell(Cell,-Cut.Volume());
+        if(Cut.Volume()>0.)UpdateCell(Cell,-Cut.Volume());
     }
     // Retain every reference cubic metre on the shoulders, outside the hull.
     // The active soil solver subsequently settles the windrows.
-    if(Displaced.Volume()>Epsilon)
+    if(Displaced.Volume()>0.)
     {
         Spread(Center-Across*(Reach.X+1.15),Across,{.65,Reach.Y},Displaced.Take(Displaced.Volume()*.5));
         Spread(Center+Across*(Reach.X+1.15),Across,{.65,Reach.Y},Displaced);
@@ -1015,7 +1057,7 @@ double AMudTerrain::CompactBody(FVector2D Center,FVector2D Across,FVector2D Reac
         // Concentrate the supported load on the actual contact patch, rather than
         // diluting it over the empty underside when a narrow crest touches one edge.
         const double Packed=Edit(Cell).Compact(FMath::Clamp(SupportedKN/80.*Contact.Value/ContactWeight,0.,2.)*Dt*4,Wetness(XY));
-        if(Packed>Epsilon)UpdateCell(Cell);
+        if(Packed>0.)UpdateCell(Cell);
     }
     return LoadShare;
 }
@@ -1028,7 +1070,7 @@ void AMudTerrain::PressTrack(FVector2D Center, FVector2D Forward, double HalfLen
         return;
     const FVector2D Right(-Forward.Y, Forward.X);
     const double EdgeWidth = HalfWidth + Scrub * 0.22;
-    const double Radius = FMath::Sqrt(FMath::Square(HalfLength) + FMath::Square(EdgeWidth)) + (bTracked ? 0.0 : 0.71);
+    const double Radius = FMath::Sqrt(FMath::Square(HalfLength) + FMath::Square(EdgeWidth)) + .71;
     Load Displaced;
     for (const int32 Cell : Cells(Center, Radius))
     {
@@ -1059,7 +1101,7 @@ void AMudTerrain::PressTrack(FVector2D Center, FVector2D Forward, double HalfLen
         }
         const int32 OldWear = TrackWear.FindRef(Cell);
         const double Compressed = Edit(Cell).Compact(Contact * LoadFactor * (1.0 - Scrub) * 0.10, Wetness(Point));
-        if (Compressed > Epsilon) UpdateCell(Cell);
+        if (Compressed > 0.) UpdateCell(Cell);
         if (!Changed[Cell].Layers.empty()) Softness *= 1.0 - Changed[Cell].Layers.back().Packing * 0.65;
         const auto Pressure = RunningGear::PressGround(OldWear, Contact, Softness, Wetness(Point), Scrub, bTracked, LoadFactor);
         if (Pressure.Wear == OldWear)
@@ -1067,7 +1109,7 @@ void AMudTerrain::PressTrack(FVector2D Center, FVector2D Forward, double HalfLen
         TrackWear.Add(Cell, static_cast<uint8>(Pressure.Wear));
         if (Pressure.Depth > Epsilon)
         {
-            const Load Cut = Edit(Cell).CutToHeight(Heights[Cell] - Pressure.Depth, BIG_NUMBER);
+            const Load Cut = Edit(Cell).CutToHeight(Heights[Cell] - Pressure.Depth, BIG_NUMBER, true);
             if (Cut.Volume() > 0)
             {
                 Displaced.Receive(Cut);
@@ -1257,7 +1299,7 @@ double AMudTerrain::Grade(FVector2D XY, FVector2D Across, FVector2D Reach, doubl
     {
         const FVector2D Point(Entry.Key%Samples,Entry.Key/Samples);
         const double Plane=ToolHeight+FVector2D::DotProduct(Point-XY,Gradient);
-        const Load Cut = Edit(Entry.Key).CutToHeight(FMath::Max(Plane,Heights[Entry.Key]-Entry.Value*Fraction),BIG_NUMBER);
+        const Load Cut = Edit(Entry.Key).CutToHeight(FMath::Max(Plane,Heights[Entry.Key]-Entry.Value*Fraction),BIG_NUMBER,true);
         Moved.Receive(Cut);
         if (Cut.Volume() > 0)
             UpdateCell(Entry.Key, -Cut.Volume());
@@ -2229,7 +2271,7 @@ bool AMudTerrain::RestoreTerrain(const TSharedPtr<FJsonObject>& Data)
             }
             const double Wet=Number[7+MaterialCount];
             if (Wet<0 || Wet>1) return false;
-            if (Mass.Volume() > Epsilon)
+            if (Mass.Volume() > 0.)
                 RestoredPours.Add({Position, Velocity, Radius, Mass,Wet});
         }
     }
@@ -2265,7 +2307,9 @@ bool AMudTerrain::RestoreTerrain(const TSharedPtr<FJsonObject>& Data)
             double Packed = 0;
             if (Packing && (!(*Packing)[I / 2]->TryGetNumber(Packed) || !FMath::IsFinite(Packed) || Packed < 0 || Packed > 1))
                 return false;
-            bool Mobile=true;
+            // Legacy saves predate the loose flag. The bottom rock layer
+            // belonged to the original bed. Higher rock layers are fill.
+            bool Mobile=I!=0 || Type!=static_cast<double>(Material::Rock);
             if(Loose&&!(*Loose)[I/2]->TryGetBool(Mobile))return false;
             if (Volume > 0) Column.Layers.push_back({static_cast<Material>(static_cast<uint8>(Type)), Volume, Packed, Mobile});
         }

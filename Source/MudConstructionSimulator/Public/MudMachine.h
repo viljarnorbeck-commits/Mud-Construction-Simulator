@@ -50,6 +50,10 @@ public:
     void Halt();
     void StopWork();
     double GetLastWorkVolume() const { return LastWorkVolume; }
+    FString ContactReport() const;
+    void FinishRollover(double Dt,const AMudTerrain& Terrain);
+    double BedAngle() const { return Bed.Angle; }
+    double SideSpeed() const { return Stability.LateralSpeed; }
     double GetArticulation() const { return Articulation; }
     double BladeYaw = 0;
     double ArticulationLimit() const;
@@ -60,7 +64,8 @@ public:
     FVector ToolPoint() const;
     // Swept collision of an airborne material packet against the moving bed.
     double LoaderRimClearance(const FTransform& Bucket, const FTransform& Arms) const;
-    bool InterceptMaterial(FVector From, FVector& To, FVector& Velocity, Earthwork::Load& Material, bool bReceive = true, double IncomingWet = -1);
+    bool InterceptMaterial(FVector From, FVector& To, FVector& Velocity, Earthwork::Load& Material,
+        bool bReceive = true, double IncomingWet = -1, double Dt = 0);
     FVector BedLoadPoint() const;
     FTransform CabView() const;
     USceneComponent* GetDriverSeat() const { return DriverSeat; }
@@ -105,6 +110,13 @@ public:
     int32 RolledSide = 0;
 
 private:
+    friend class AMudOperator;
+    RunningGear::Plane WheelSupport(const AMudTerrain& Ground,FVector2D Center,double Yaw,double Bend,bool Sink) const;
+    FVector PayloadCentre() const;
+    RunningGear::Balance Stability;
+    double RollProgress=0, LastYawRate=0, AxleSink=0, AvailableKN=0, BellyDepth=0;
+    enum class EBlock : uint8 { None, Boundary, Water, Ground, Obstacle };
+    EBlock ContactBlock=EBlock::None;
     friend class AMudWorldValidation;
     friend class AMudMaterialReview;
     friend bool RunLoaderValidation(AMudTerrain&, const TArray<AMudMachine*>&, bool);
@@ -273,6 +285,7 @@ private:
     UInstancedStaticMeshComponent* BladeClods = nullptr;
     TOptional<FVector> BladeHeapAnchor;
     bool bReceivedLoad = false;
+    TOptional<FTransform> PreviousBedFrame;
     double BladeHeapFraction = 0;
     double BladeFlowTravel = 0;
     double RenderedBladeTravel = 0;
@@ -284,6 +297,7 @@ private:
     double MaterialMoved = 0;
     double LastWorkVolume = 0;
     double DraftForceKN = 0;
+    DozerRig::BladeContact BladeContact;
     TOptional<FTransform> LastBladePose;
     TOptional<FVector> LastToolContact;
     float SoundTravel = 0;
@@ -310,5 +324,5 @@ private:
     double BladeClearance(const AMudTerrain& Terrain, double Lift) const;
     double SampleBladeDatum(const AMudTerrain& Terrain) const;
     double OffRoadRadius() const;
-    double EmptyBucket(double Amount, AMudTerrain& Terrain, const TArray<AMudMachine*>& Fleet);
+    double EmptyBucket(double Amount, AMudTerrain& Terrain, FVector OutletVelocity);
 };

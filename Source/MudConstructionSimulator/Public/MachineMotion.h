@@ -16,6 +16,50 @@ struct HydraulicInput
     double Tilt = 0;
 };
 
+// Integrate input over an exact 1/60 s of simulation, including a mouse
+// impulse that arrived entirely within a short display frame.
+struct Controls
+{
+    double Throttle=0, Steering=0, A=0, B=0;
+    HydraulicInput Direct{};
+    bool Brake=false;
+    void Add(const Controls& In,double Weight)
+    {
+        Throttle+=In.Throttle*Weight; Steering+=In.Steering*Weight;
+        A+=In.A*Weight; B+=In.B*Weight;
+        Direct.Boom+=In.Direct.Boom*Weight; Direct.Stick+=In.Direct.Stick*Weight;
+        Direct.Curl+=In.Direct.Curl*Weight; Direct.Swing+=In.Direct.Swing*Weight;
+        Direct.Tilt+=In.Direct.Tilt*Weight;
+        Brake|=In.Brake;
+    }
+};
+
+struct StepClock
+{
+    static constexpr double Interval=1./60.;
+    double Pending=0;
+    Controls Integrated{};
+    template<class Step>
+    void Advance(double Seconds,const Controls& Input,Step&& Simulate)
+    {
+        // Bound catch-up after a stall without stretching solver timesteps.
+        Seconds=std::min(Seconds,.25);
+        while(Seconds>1.e-10)
+        {
+            const double Slice=std::min(Seconds,Interval-Pending);
+            Integrated.Add(Input,Slice/Interval);
+            Pending+=Slice;
+            Seconds-=Slice;
+            if(Pending>=Interval-1.e-10)
+            {
+                const auto Current=Integrated;
+                Pending=0; Integrated={};
+                Simulate(Interval,Current);
+            }
+        }
+    }
+};
+
 enum class MouseTool { Excavator, Blade, Loader };
 
 constexpr double MouseLookDegreesPerCount = 0.090;

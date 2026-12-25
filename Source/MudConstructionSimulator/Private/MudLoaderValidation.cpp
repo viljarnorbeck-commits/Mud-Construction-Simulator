@@ -11,6 +11,8 @@ bool RunLoaderValidation(AMudTerrain& Terrain, const TArray<AMudMachine*>& Fleet
     using namespace Earthwork;
     if (Fleet.Num() != 5) return false;
     constexpr double Dt = 1.0 / 60;
+    constexpr double AbsoluteLimit = 1.e-5; // tonnes
+    constexpr double RelativeLimit = 1.e-6; // relative to the payload transferred
     const auto Original = Terrain.SaveTerrain();
     const auto XY = [](FVector P) { return FVector2D(P.X, P.Y); };
     const auto Balance = [&]()
@@ -18,6 +20,20 @@ bool RunLoaderValidation(AMudTerrain& Terrain, const TArray<AMudMachine*>& Fleet
         double Mass = Terrain.MaterialBalance();
         for (auto* Machine : Fleet) Mass += Machine->Cargo.Mass();
         return Mass;
+    };
+    const auto Inventory = [&]()
+    {
+        Load Total = Terrain.MaterialDeltas();
+        for (auto* Machine : Fleet) Total.Receive(Machine->Cargo);
+        return Total;
+    };
+    const auto MassError = [&](const Load& Reference)
+    {
+        const Load Current = Inventory();
+        double Error = 0.;
+        for (size_t I = 0; I < MaterialCount; ++I)
+            Error += FMath::Abs(Current.Volumes[I] - Reference.Volumes[I]) * TonnesPerM3[I];
+        return Error;
     };
     auto* Loader = Fleet[4];
     const FVector2D Start = XY(Terrain.Start);
@@ -32,8 +48,8 @@ bool RunLoaderValidation(AMudTerrain& Terrain, const TArray<AMudMachine*>& Fleet
                 Candidate.Y > Terrain.GetWorldSize()-30) continue;
             double Low = BIG_NUMBER, High = -BIG_NUMBER;
             bool Clear = true;
-            for (int32 I = -4; I <= 18; I += 2)
-                for (int32 J = -4; J <= 4; J += 2)
+            for (int32 I = -10; I <= 10; I += 2)
+                for (int32 J = -4; J <= 14; J += 2)
                 {
                     const auto P = Candidate + FVector2D(I,J);
                     Low = FMath::Min(Low, Terrain.Height(P)); High = FMath::Max(High, Terrain.Height(P));
@@ -43,6 +59,35 @@ bool RunLoaderValidation(AMudTerrain& Terrain, const TArray<AMudMachine*>& Fleet
         }
     bool Passed = Best < 1.0;
     double MaximumError = 0;
+    if (!KeepTruckLoad)
+    {
+        // E. Lower into contact, wait, then pull and curl via the real
+        // hydraulic cycle, all with the chassis at precisely the same spot.
+        auto* Digger = Fleet[1];
+        Digger->StopWork();
+        Digger->Position = Center;
+        Digger->Heading = Digger->BucketTilt = Digger->Swing = 0;
+        Digger->Boom = 15; Digger->Stick = -14; Digger->Curl = -73;
+        Digger->bOtherGroup = false;
+        Digger->UpdatePose(Terrain);
+        const Load Initial = Inventory();
+        for (int32 I = 0; I < 180; ++I) Digger->Work(Dt, I < 120 ? -1. : 0., 0, Terrain, Fleet);
+        const bool ContactOnly = Digger->bBucketGround && Digger->Cargo.Volume() <= Epsilon;
+        Digger->ToggleTool();
+        for (int32 I = 0; I < 390; ++I)
+        {
+            Digger->Work(Dt, 0, 0, Terrain, Fleet);
+            Terrain.AdvanceSoil(Dt);
+        }
+        const double Dig = Digger->Cargo.Volume();
+        const double Error = MassError(Initial);
+        const double Relative = Error / FMath::Max(Epsilon, Digger->Cargo.Mass());
+        const bool Stationary = Digger->Position.Equals(Center, Epsilon) && FMath::Abs(Digger->Speed) <= Epsilon;
+        Passed &= ContactOnly && Stationary && Dig > .25 && Dig <= Digger->Capacity() + Epsilon &&
+            Error < AbsoluteLimit && Relative < RelativeLimit;
+        UE_LOG(LogTemp, Display, TEXT("Excavator E: stationary %d, contact only %d, dug %.3f m3, mass error %.9g t (%.9g relative)"),
+            Stationary, ContactOnly, Dig, Error, Relative);
+    }
     for (const int32 ReceiverIndex : {2,3})
     {
         Passed &= Terrain.RestoreTerrain(Original);
@@ -66,6 +111,7 @@ bool RunLoaderValidation(AMudTerrain& Terrain, const TArray<AMudMachine*>& Fleet
         const FVector2D PilePosition = XY(Loader->ToolPoint()) + FVector2D(1.7,0);
         Terrain.Deposit(PilePosition, 1.3, Pile);
         const double Expected = Balance();
+        const Load Initial = Inventory();
         auto* Receiver = Fleet[ReceiverIndex];
         bool CheckApproach=false;
         double RimClearance=BIG_NUMBER;
@@ -95,18 +141,27 @@ bool RunLoaderValidation(AMudTerrain& Terrain, const TArray<AMudMachine*>& Fleet
         };
         for (int32 I = 0; I < 600 && Loader->Cargo.Volume() < 1.2; ++I) Step(0.42, 0, 0);
         Loader->Halt();
-        const double Scooped = Loader->Cargo.Volume();
-        // Roll back first, then reverse with the load and raise both hydraulic circuits together.
+        // Rolling the lip up and forward through the face can finish a bite
+        // even at zero wheel speed. Retention starts once that motion ends.
+        const double AtStop = Loader->Cargo.Volume();
+        for (int32 I = 0; I < 30; ++I) Step(0, 0, 0);
+        const bool Held = FMath::Abs(Loader->Cargo.Volume() - AtStop) < Epsilon;
         for (int32 I = 0; I < 90; ++I) Step(0, 0, -1);
+        const double Scooped = Loader->Cargo.Volume();
         const FVector2D BeforeReverse = Loader->Position;
-        for (int32 I = 0; I < 120; ++I) Step(-0.35, 0.7, 0);
+        // Reverse far enough for a clear loading lane. Parking on the source
+        // pile puts a rear tyre on the crest and invalidates the transport test.
+        constexpr double Approach = 7.4;
+        const double Lane = PilePosition.X - 3.6;
+        for (int32 I = 0; I < 540 && Loader->Position.X + Approach > Lane; ++I)
+            Step(-0.35, 0.7, 0);
         Loader->Halt();
         const double Reversed = FVector2D::Distance(BeforeReverse, Loader->Position);
         for (int32 I = 0; I < 430; ++I) Step(0, 1, -0.3);
         const double Retained = Loader->Cargo.Volume();
         Receiver->Heading = 90; CheckApproach=true;
-        Receiver->Position = Loader->Position + FVector2D(7.4,0); Receiver->UpdatePose(Terrain);
-        Receiver->Position += Loader->Position + FVector2D(7.4,0) - XY(Receiver->BedLoadPoint());
+        Receiver->Position = Loader->Position + FVector2D(Approach,0); Receiver->UpdatePose(Terrain);
+        Receiver->Position += Loader->Position + FVector2D(Approach,0) - XY(Receiver->BedLoadPoint());
         Receiver->UpdatePose(Terrain);
         const double TargetX = Receiver->BedLoadPoint().X - 3.9;
         const FVector2D BeforeHaul = Loader->Position;
@@ -117,7 +172,8 @@ bool RunLoaderValidation(AMudTerrain& Terrain, const TArray<AMudMachine*>& Fleet
         for (int32 I = 0; I < 300; ++I) Step(0,0,1);
         Terrain.SettlePours();
         const double Received = Receiver->Cargo.Volume();
-        const bool Loaded = Scooped > 0.5 && FMath::Abs(Retained - Scooped) < 0.00001 &&
+        const bool Loaded = Held && AtStop > 0.5 && Scooped >= AtStop - Epsilon &&
+            FMath::Abs(Retained - Scooped) < 0.00001 &&
             Received > Retained * 0.98 && Loader->Cargo.Volume() < Epsilon &&
             Reversed > 0.5 && Travel > 2 && BodyGap > 3.65 && BodyGap < 4.15;
         for(int32 I=0;I<110;++I) Step(0,0,-1);
@@ -126,18 +182,70 @@ bool RunLoaderValidation(AMudTerrain& Terrain, const TArray<AMudMachine*>& Fleet
         Loader->Halt();
         const double Withdrawal=BeforeWithdrawal.X-Loader->Position.X;
         Passed &= Withdrawal>.5 && Loader->Curl>0;
-        UE_LOG(LogTemp,Display,TEXT("Loader withdrawal %.2f m, rollback %.1f deg"),Withdrawal,Loader->Curl);
+        UE_LOG(LogTemp,Display,TEXT("Loader withdrawal %.2f m, rollback %.1f deg, before curl %.3f m3, held %d"),
+            Withdrawal,Loader->Curl,AtStop,Held);
         const Load BeforeDrive = Receiver->Cargo;
-        for (int32 I = 0; I < 120; ++I) Receiver->Drive(Dt, 0.4, 0, false, Terrain, Fleet);
+        const FVector2D BeforeTransport = Receiver->Position;
+        for (int32 I = 0; I < 120; ++I)
+        {
+            Receiver->Drive(Dt, 0.4, 0, false, Terrain, Fleet);
+            Receiver->Work(Dt, 0, 0, Terrain, Fleet);
+            Terrain.AdvancePours(Dt); Terrain.AdvanceSoil(Dt);
+        }
         Receiver->Halt();
+        const double Distance = FVector2D::Distance(BeforeTransport, Receiver->Position);
         bool KeptLoad = true;
         for (int32 M = 0; M < MaterialCount; ++M)
             KeptLoad &= FMath::Abs(BeforeDrive.Volumes[M] - Receiver->Cargo.Volumes[M]) < 0.000001;
         // The crossing regression continues with the material actually caught by the FMX.
         if (KeepTruckLoad && ReceiverIndex == 3)
             return Passed && Loaded && KeptLoad && RimClearance > 0 && RimClearance < BIG_NUMBER &&
-                CabSetback > 0 && MaximumError < 0.00001;
-        // Save/restore in-flight material uses the production terrain schema.
+                CabSetback > 0 && MaximumError < AbsoluteLimit;
+        // F. Follow the material from the actual loader through transport and
+        // hydraulic discharge. Count the ground independently of in-flight packets.
+        const double BeforeTip = Terrain.MaterialVolumeBalance();
+        Receiver->ToggleUnload();
+        double PeakPitch = 0.;
+        for (int32 I = 0; I < 300; ++I)
+        {
+            Receiver->Work(Dt, 0, 0, Terrain, Fleet);
+            PeakPitch = FMath::Max(PeakPitch, Receiver->Bed.Angle);
+            Terrain.AdvancePours(Dt); Terrain.AdvanceSoil(Dt);
+            MaximumError = FMath::Max(MaximumError, FMath::Abs(Balance() - Expected));
+        }
+        const double Deposited = Terrain.MaterialVolumeBalance() - BeforeTip;
+        const double Error = MassError(Initial);
+        const double Relative = Error / FMath::Max(Epsilon, BeforeDrive.Mass());
+        const bool Tipped = PeakPitch > 25. && !Receiver->IsTipping() && Receiver->Cargo.Volume() < Epsilon &&
+            FMath::Abs(Deposited - Received) < .00001;
+        Passed &= Tipped && Distance > 1. && Error < AbsoluteLimit && Relative < RelativeLimit;
+        UE_LOG(LogTemp, Display, TEXT("Loader F %s: carried %.3f m3 for %.2f m, peak %.1f deg, deposited %.3f m3, tip %d, mass error %.9g t (%.9g relative)"),
+            Receiver->Name(), Received, Distance, PeakPitch, Deposited, Tipped, Error, Relative);
+        // Drive the empty receiver forward again. During one real drive step
+        // the front wall crosses a vertically falling packet. Testing both
+        // endpoints in the final frame would miss this collision completely.
+        for (int32 I = 0; I < 120 && Receiver->Speed < 1.; ++I)
+        {
+            Receiver->Drive(Dt, .45, 0, false, Terrain, Fleet);
+            Receiver->Work(Dt, 0, 0, Terrain, Fleet);
+            Terrain.AdvancePours(Dt); Terrain.AdvanceSoil(Dt);
+        }
+        const FTransform StartFrame = Receiver->TipBed->GetComponentTransform();
+        Receiver->Drive(Dt, .35, 0, false, Terrain, Fleet);
+        Receiver->Work(Dt, 0, 0, Terrain, Fleet);
+        const FTransform EndFrame = Receiver->TipBed->GetComponentTransform();
+        const FVector FrontWall(ReceiverIndex == 3 ? AMudMachine::TruckBedFrontCm - 8. : 365., 0., 55.);
+        const FVector From = (StartFrame.TransformPosition(FrontWall) + EndFrame.TransformPosition(FrontWall)) / 200.;
+        FVector Velocity(0., 0., -1.), To = From + Velocity * Dt;
+        Load Probe; Probe.Add(Material::Sand, .02);
+        const bool MovingWall = StartFrame.InverseTransformPosition(From * 100.).X > FrontWall.X &&
+            EndFrame.InverseTransformPosition(To * 100.).X < FrontWall.X &&
+            Receiver->InterceptMaterial(From, To, Velocity, Probe, true, .15, Dt) &&
+            FVector::DotProduct(Velocity, EndFrame.GetUnitAxis(EAxis::X)) > 0. &&
+            Probe.Volume() == .02 && Receiver->Cargo.Volume() < Epsilon;
+        Terrain.AdvancePours(Dt); Terrain.AdvanceSoil(Dt);
+        // Save/restore in-flight material using the production terrain schema.
+        // The receiver continues to roll under the stream until the sand lands.
         Load Air; Air.Add(Material::Sand, 0.2);
         const FVector Bed = Receiver->BedLoadPoint();
         Terrain.Pour(Bed + FVector(0,0,3), FVector::ZeroVector, 0.6, Air);
@@ -145,15 +253,30 @@ bool RunLoaderValidation(AMudTerrain& Terrain, const TArray<AMudMachine*>& Fleet
         const auto Saved = Terrain.SaveTerrain();
         Terrain.AdvancePours(0.1);
         const bool Restored = Terrain.RestoreTerrain(Saved) && FMath::Abs(Balance() - WithAir) < 0.00001;
+        const FVector2D BeforeCatch = Receiver->Position;
+        for (int32 I = 0; I < 80 && Receiver->Cargo.Volume() < .19; ++I)
+        {
+            Receiver->Drive(Dt, .1, 0, false, Terrain, Fleet);
+            Receiver->Work(Dt, 0, 0, Terrain, Fleet);
+            Terrain.AdvancePours(Dt); Terrain.AdvanceSoil(Dt);
+        }
+        const double CatchTravel = FVector2D::Distance(BeforeCatch, Receiver->Position);
+        Receiver->Halt();
+        const bool AirCaught = FMath::Abs(Receiver->Cargo.Volume() - 0.2) < 0.00001;
+        Passed &= MovingWall && CatchTravel > .1 && AirCaught;
+        UE_LOG(LogTemp, Display, TEXT("Moving receiver %s: swept wall %d, travel %.3f m, caught %.3f m3"),
+            Receiver->Name(), MovingWall, CatchTravel, Receiver->Cargo.Volume());
         Terrain.SettlePours();
-        const bool AirCaught = FMath::Abs(Receiver->Cargo.Volume() - Received - 0.2) < 0.00001;
         // A full bed keeps its load and routes excess back to the shared terrain solver.
         Receiver->Cargo.Add(Material::Gravel, Receiver->Capacity() - Receiver->Cargo.Volume());
+        Receiver->UpdatePose(Terrain);
         const double FullMass = Receiver->Cargo.Mass();
+        const double OverflowStart = Terrain.MaterialVolumeBalance();
         Terrain.Pour(Receiver->BedLoadPoint() + FVector(0,0,3), FVector::ZeroVector, 0.6, Air);
         const double OverflowExpected = Balance();
-        Terrain.SettlePours();
+        for (int32 I = 0; I < 240; ++I) Terrain.AdvancePours(Dt);
         const bool Overflow = FMath::Abs(Receiver->Cargo.Mass() - FullMass) < 0.00001 &&
+            FMath::Abs(Terrain.MaterialVolumeBalance() - OverflowStart - Air.Volume()) < 0.00001 &&
             FMath::Abs(Balance() - OverflowExpected) < 0.00001;
         UE_LOG(LogTemp, Display, TEXT("Loader %s min rim clearance %.2f cm, cab setback %.2f cm"),Receiver->Name(),RimClearance,CabSetback);
         Passed &= RimClearance>0 && RimClearance<BIG_NUMBER && CabSetback>0;
@@ -187,7 +310,7 @@ bool RunLoaderValidation(AMudTerrain& Terrain, const TArray<AMudMachine*>& Fleet
         UE_LOG(LogTemp, Display, TEXT("Loader %s: scoop %.3f, retain %.3f, reverse %.2f, approach %.2f, gap %.2f, receive %.3f, cycle %d, retain %d, air-save %d/%d, overflow %d"),
             Receiver->Name(), Scooped, Retained, Reversed, Travel, BodyGap, Received, Loaded, KeptLoad, Restored, AirCaught, Overflow);
     }
-    Passed &= MaximumError < 0.00001;
+    Passed &= MaximumError < AbsoluteLimit;
     UE_LOG(LogTemp, Display, TEXT("Loader acceptance: %s, maximum mass error %.9f t, patch variation %.3f m"),
         Passed ? TEXT("passed") : TEXT("failed"), MaximumError, Best);
     return Passed;

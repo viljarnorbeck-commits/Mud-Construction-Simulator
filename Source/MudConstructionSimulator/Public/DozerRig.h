@@ -39,6 +39,47 @@ inline Point Origin(double Lift,double Yaw,double Tilt)
 }
 inline double Wing(double Across) { return std::max(0.,std::abs(Across)-117.)*.5; }
 inline Point Edge(double Across) { return {12+Wing(Across),Across,-26.5}; }
+// Draft and excavation share the centres of these strips on the visible lip.
+constexpr int StripCount=12;
+constexpr double StripWidth=2*HalfBlade/(100*StripCount); // metres
+inline Point StripEdge(int I) { return Edge(HalfBlade*((2.*I+1)/StripCount-1)); }
+
+inline double StripDraftKN(const Earthwork::Layer& Surface,double Wet,double Depth,double Yaw)
+{
+    const double Passive=SoilDraft::DraftKN(Surface.Type,Wet,StripWidth,Depth,0,Yaw);
+    // Intact rock bears against the steel instead of flowing. Broken aggregate
+    // is still diggable. Packing stiffens soil without increasing its mass.
+    if(Surface.Type==Earthwork::Material::Rock&&!Surface.Loose)
+        return Passive+std::max(0.,Depth)*StripWidth*1600.;
+    return Passive*(1+.65*Surface.Packing);
+}
+
+struct BladeContact
+{
+    double PullKN=0, WedgeKN=0;
+    double Compressed=0; // m, displacement already mobilised at this face
+
+    // At breakaway the tracks can press a finite thickness of soil ahead of
+    // the edge before the chassis moves. Neither elapsed time nor track spin
+    // can replenish it. Only actual travel brings new ground to the blade.
+    double Press(double Dt,double Travel,double DraftKN)
+    {
+        Compressed=std::max(0.,Compressed-std::abs(Travel));
+        const double FaceKN=DraftKN-WedgeKN, Available=PullKN-WedgeKN;
+        if(Dt<=0||Travel<0||FaceKN<=0||Available<=0||FaceKN<.75*Available)return 0;
+        const double Limit=.16*std::clamp((Available/FaceKN-.45)/.55,0.,1.);
+        const double Stroke=std::max(0.,std::min(Limit-Compressed,.16*Dt-Travel));
+        Compressed+=Stroke;
+        return Stroke;
+    }
+};
+
+inline double CutBudget(double Dt,double ForwardTravel,double PressureTravel)
+{
+    // Reference m3 per strip. The cut plane and material resistance further
+    // limit this budget. A reverse stroke or an idle blade excavates nothing.
+    return std::min(5.*Dt,3.8*(std::max(0.,ForwardTravel)+PressureTravel))/StripCount;
+}
 struct ProfilePoint {double X,Z;};
 inline constexpr std::array<ProfilePoint,7> Profile{{{12,-26.5},{0,-11},{-9,8},{-16,30},{-15,52},{-6,74},{13,94}}};
 inline double FaceX(double Z,double Y){

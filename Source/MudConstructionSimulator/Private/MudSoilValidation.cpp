@@ -1,5 +1,4 @@
 #include "SoilValidation.h"
-#include "LoaderRig.h"
 #include "MudTerrain.h"
 #include "MudMachine.h"
 #include "HAL/PlatformTime.h"
@@ -43,7 +42,37 @@ bool RunSoilValidation(AMudTerrain& Terrain, const TArray<AMudMachine*>& Fleet)
     };
     bool Passed = true;
     double MaximumError = 0;
+    constexpr double AbsoluteToleranceT = 1.e-6, RelativeTolerance = 1.e-8;
+    double MaxTypeErrorT = 0, MaxTypeRelative = 0;
+    const auto Audit = [&](const Load& Introduced)
+    {
+        auto Actual = Terrain.MaterialDeltas();
+        for (auto* Machine : Fleet) Actual.Receive(Machine->Cargo);
+        for (size_t M = 0; M < MaterialCount; ++M)
+        {
+            const double ErrorT = FMath::Abs(Actual.Volumes[M] - Introduced.Volumes[M]) * TonnesPerM3[M];
+            MaxTypeErrorT = FMath::Max(MaxTypeErrorT, ErrorT);
+            // A material with zero net input only has an absolute error.
+            if (Introduced.Volumes[M] > 0)
+                MaxTypeRelative = FMath::Max(MaxTypeRelative, ErrorT / (Introduced.Volumes[M] * TonnesPerM3[M]));
+        }
+        return MaxTypeErrorT <= AbsoluteToleranceT && MaxTypeRelative <= RelativeTolerance;
+    };
     const double Started = FPlatformTime::Seconds();
+    Passed &= Reset();
+    Load Mixed, Trace;
+    for (size_t M = 0; M < MaterialCount; ++M) Mixed.Add(static_cast<Material>(M), .35 + .1 * M);
+    Trace.Add(Material::Clay, .5 * Epsilon);
+    const FVector Origin(166, 770, Terrain.Height({166,770}) + 4.);
+    Terrain.Pour(Origin, FVector::ForwardVector, .78, Mixed, .36);
+    Terrain.Pour(Origin, FVector::RightVector, .78, Trace, .64);
+    Mixed.Receive(Trace);
+    Terrain.AdvancePours(1./60);
+    Passed &= Audit(Mixed);
+    const auto Air = Terrain.SaveTerrain();
+    Passed &= Air->GetArrayField(TEXT("fallingLoads")).Num() == 2 && Terrain.RestoreTerrain(Air)
+        && Terrain.SaveTerrain()->GetArrayField(TEXT("fallingLoads")).Num() == 2 && Audit(Mixed);
+    Passed &= Settle() && Audit(Mixed);
     for (const double Angle : {-25.0, 0.0, 25.0})
     {
         Passed &= Reset();
@@ -75,6 +104,7 @@ bool RunSoilValidation(AMudTerrain& Terrain, const TArray<AMudMachine*>& Fleet)
         }
         const bool Dropped = Dozer->Cargo.Volume() < 0.001;
         Passed &= Settle() && Pushed && Dropped;
+        Passed &= Audit(Sand);
 
         double Highest = -BIG_NUMBER;
         FVector2D Pile;
@@ -86,22 +116,21 @@ bool RunSoilValidation(AMudTerrain& Terrain, const TArray<AMudMachine*>& Fleet)
             }
         auto* Loader = Fleet[4];
         Dozer->Position = FVector2D(145,740); Dozer->UpdatePose(Terrain);
-        Loader->Position = Pile - FVector2D(6,0);
-        // Put the teeth into the sloped toe rather than riding above it as the tyres climb.
-        Loader->Boom = LoaderRig::MinBoom; Loader->Curl = -12;
+        // Start clear of the face. Placing the teeth below the ground and
+        // then lifting them made the setup itself excavate a bucketful.
+        Loader->Position = Pile - FVector2D(8.15,0);
+        Loader->Boom = -4; Loader->Curl = -12;
         Loader->UpdatePose(Terrain);
-        const FVector Lip = Loader->ToolPoint();
-        Loader->Position += Pile - FVector2D(Lip.X, Lip.Y) - FVector2D(2.8, 0);
-        Loader->UpdatePose(Terrain);
-        // Approach the face with a shallow bite. The previous dozer pass can leave
-        // the wheel path below the pile; minimum boom height would bury the teeth.
-        for(int I=0;I<240;++I)
-        {
-            const FVector P=Loader->ToolPoint();
-            if(Terrain.Height({P.X,P.Y})-P.Z<.18)break;
-            Loader->Work(1./60,.65,0,Terrain,Fleet);
-        }
         const FVector2D IntakeStart=Loader->Position;
+        for (int32 I = 0; I < 210; ++I)
+        {
+            Loader->Work(1./60, I < 180 ? -.45 : 0., 0, Terrain, Fleet);
+            Terrain.AdvanceSoil(1./60);
+        }
+        const double StationaryLoad = Loader->Cargo.Volume();
+        const FVector Lowered = Loader->ToolPoint();
+        const double ContactGap = Lowered.Z - Terrain.Height({Lowered.X, Lowered.Y});
+        Passed &= StationaryLoad < Epsilon && ContactGap < .15;
         for (int32 I = 0; I < 300 && Loader->Cargo.Volume() < 0.5; ++I)
         {
             Loader->Drive(1.0 / 60, 0.5, 0, false, Terrain, Fleet);
@@ -111,6 +140,11 @@ bool RunSoilValidation(AMudTerrain& Terrain, const TArray<AMudMachine*>& Fleet)
             Terrain.AdvanceSoil(1.0 / 60);
         }
         const double Scooped = Loader->Cargo.Volume();
+        const double Advance = Loader->Position.X - IntakeStart.X;
+        Passed &= Advance > .15;
+        UE_LOG(LogTemp, Display, TEXT("Soil loader entry %.0f: lowered gap %.4f m, stationary volume %.9g m3, forward %.3f m"),
+            Angle, ContactGap, StationaryLoad, Advance);
+        Passed &= Audit(Sand);
         const FVector IntakeLip=Loader->ToolPoint();
         UE_LOG(LogTemp,Display,TEXT("Soil intake %.0f: pile %s, start %s, end %s, lip %.3f vs ground %.3f, boom %.1f curl %.1f speed %.2f roll %d, %s"),
             Angle,*Pile.ToString(),*IntakeStart.ToString(),*Loader->Position.ToString(),IntakeLip.Z,
@@ -131,6 +165,11 @@ bool RunSoilValidation(AMudTerrain& Terrain, const TArray<AMudMachine*>& Fleet)
         }
         Loader->Halt();
         const FVector TipPosition = Loader->ToolPoint();
+        const FVector2D TipCell(FMath::RoundToDouble(TipPosition.X), FMath::RoundToDouble(TipPosition.Y));
+        TArray<double> BeforeTip;
+        for (int32 X = -4; X <= 4; ++X)
+            for (int32 Y = -2; Y <= 2; ++Y)
+                BeforeTip.Add(Terrain.Height(TipCell + FVector2D(X,Y)));
         for (int32 I = 0; I < 240; ++I)
         {
             Loader->Work(1.0 / 60, 0, 1, Terrain, Fleet);
@@ -139,11 +178,24 @@ bool RunSoilValidation(AMudTerrain& Terrain, const TArray<AMudMachine*>& Fleet)
         }
         Passed &= Settle();
         const bool Tipped = Loader->Cargo.Volume() < 0.001;
+        Passed &= Audit(Sand);
         const double CarriedDistance = FVector2D::Distance(From, Loader->Position);
-        const FVector2D NewPile(TipPosition.X, TipPosition.Y);
+        // Find the actual landing site after the lip rotates and the load
+        // travels through the air. Route a tyre over it, not the truck centre.
+        FVector2D NewPile = TipCell;
+        int32 Probe = 0;
+        double Rise = 0.;
+        for (int32 X = -4; X <= 4; ++X)
+            for (int32 Y = -2; Y <= 2; ++Y)
+            {
+                const FVector2D Point = TipCell + FVector2D(X,Y);
+                const double Delta = Terrain.Height(Point) - BeforeTip[Probe++];
+                if (Delta > Rise) { Rise = Delta; NewPile = Point; }
+            }
+        Passed &= Rise > .01;
         Loader->Position = FVector2D(145,748); Loader->UpdatePose(Terrain);
         auto* Truck = Fleet[3];
-        Truck->Position = NewPile - FVector2D(8, 0); Truck->Heading = 0;
+        Truck->Position = NewPile - FVector2D(8, 1.045); Truck->Heading = 0;
         Truck->UpdatePose(Terrain);
         const double BeforeDrive = Terrain.Height(NewPile);
         TArray<double> BeforeRuts;
@@ -164,8 +216,8 @@ bool RunSoilValidation(AMudTerrain& Terrain, const TArray<AMudMachine*>& Fleet)
         for (int32 X = -5; X <= 5; ++X)
             for (int32 Y = -2; Y <= 2; ++Y)
                 RutChange = FMath::Max(RutChange, FMath::Abs(Terrain.Height(NewPile + FVector2D(X,Y)) - BeforeRuts[SampleIndex++]));
-        UE_LOG(LogTemp, Display, TEXT("Soil acceptance truck: travel %.2f m, pile height change %.5f m"),
-            FVector2D::Distance(TruckStart, Truck->Position), Terrain.Height(NewPile) - BeforeDrive);
+        UE_LOG(LogTemp, Display, TEXT("Soil acceptance truck: travel %.2f m, deposited height %.5f m, tyre change %.5f m"),
+            FVector2D::Distance(TruckStart, Truck->Position), Rise, Terrain.Height(NewPile) - BeforeDrive);
         MaximumError = FMath::Max(MaximumError, FMath::Abs(Balance() - Expected));
         const auto Saved = Terrain.SaveTerrain();
         struct FSample { FVector2D Position; double Height; Material Type; };
@@ -196,10 +248,13 @@ bool RunSoilValidation(AMudTerrain& Terrain, const TArray<AMudMachine*>& Fleet)
         MaximumError = FMath::Max(MaximumError, FMath::Abs(Balance() - Expected));
         Passed &= Pushed && Dropped && Scooped > 0.2 && CarriedDistance > 1 && Tipped && Driven &&
             RutChange > 0.00001 && CellsRestored;
+        Passed &= Audit(Sand);
         UE_LOG(LogTemp, Display, TEXT("Soil acceptance angle %.0f: push %.3f m3 (%d), drop %d, loader %.3f m3, transport %.2f m, tip %d, restore %d"),
             Angle, PeakLoad, Pushed, Dropped, Scooped, CarriedDistance, Tipped, Restored);
     }
-    Passed &= MaximumError < 0.00001;
+    Passed &= MaximumError <= AbsoluteToleranceT;
+    UE_LOG(LogTemp, Display, TEXT("Soil mass per material: maximum absolute %.12g t, relative %.12g (limits %.2g t / %.2g)"),
+        MaxTypeErrorT, MaxTypeRelative, AbsoluteToleranceT, RelativeTolerance);
     UE_LOG(LogTemp, Display, TEXT("Soil acceptance: %s, maximum mass error %.9f t, elapsed %.2f s"),
         Passed ? TEXT("passed") : TEXT("failed"), MaximumError, FPlatformTime::Seconds() - Started);
     Reset();

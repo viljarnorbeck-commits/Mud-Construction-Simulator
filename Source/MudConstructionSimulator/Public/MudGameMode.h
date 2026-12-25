@@ -44,6 +44,8 @@ public:
     static FBox2D PauseButtonBounds(FVector2D ScreenSize, int32 Button);
     float FrameSeconds = 0;
     bool bShowMap = false;
+    bool bContactDebug = false;
+    void ToggleContactDebug() { bContactDebug=!bContactDebug; }
     bool bShowHelp = true;
 private:
     UPROPERTY() TObjectPtr<UCameraComponent> Camera;
@@ -130,7 +132,9 @@ private:
     void TogglePauseMenu();
     void ClosePauseMenu();
     void ClickPauseMenu();
-    void Step(double Dt, const FVector2D& Hydraulics, const MachineMotion::HydraulicInput& Mouse);
+    MachineMotion::StepClock Clock;
+    void Step(double Dt, const MachineMotion::Controls& Controls);
+    bool VerifyMachineDynamics();
     void UpdateCamera(float Dt = 0);
     void InitializeFootAvatar();
     void ResetFootMotion(double Facing);

@@ -1,4 +1,5 @@
 #include "Earthwork.h"
+#include "MachineMotion.h"
 #include "RunningGear.h"
 #include <cassert>
 #include <chrono>
@@ -98,10 +99,135 @@ void SettledBank()
     Near(G.Mass(),Loaded);
 }
 
+void MixedLedger()
+{
+    constexpr double AbsoluteToleranceT = 1.e-6, RelativeTolerance = 1.e-8;
+    double MaximumAbsoluteT = 0, MaximumRelative = 0;
+    for (double Area : {.25, 1., 4.})
+    {
+        Column Ground{0, {{Material::Rock, 2 * Area, 0, false}}, Area};
+        Load Original, Bucket, Truck, Falling;
+        for (size_t M = 0; M < MaterialCount; ++M) Original.Add(static_cast<Material>(M), (.4 + .03*M) * Area);
+        Ground.Fill(Original);
+        const auto Audit = [&]()
+        {
+            Load Actual;
+            Actual.Receive(Bucket); Actual.Receive(Truck); Actual.Receive(Falling);
+            for (const auto& Entry : Ground.Layers)
+                if (!Entry.IsFixed()) Actual.Add(Entry.Type, Entry.Volume);
+            Near(Ground.Layers.front().Volume, 2 * Area);
+            assert(Ground.Layers.front().IsFixed() && Ground.Layers.front().Packing == 0);
+            for (size_t M = 0; M < MaterialCount; ++M)
+            {
+                const double Delta = std::abs(Actual.Volumes[M] - Original.Volumes[M]);
+                MaximumAbsoluteT = std::max(MaximumAbsoluteT, Delta * TonnesPerM3[M]);
+                MaximumRelative = std::max(MaximumRelative, Delta / Original.Volumes[M]);
+                assert(MaximumAbsoluteT <= AbsoluteToleranceT && MaximumRelative <= RelativeTolerance);
+            }
+        };
+        for (int Pass = 0; Pass < 1000; ++Pass)
+        {
+            const double Before = Ground.Height();
+            Ground.Compact(.15, (Pass % 10)*.1);
+            assert(Ground.Height() <= Before + 1.e-10);
+            Audit();
+            const double Plane = Ground.Height() - .22;
+            Bucket = Ground.CutToHeight(Plane, Original.Volume(), true);
+            Near(Ground.Height(), Plane);
+            const double Capacity = (Pass % 5 == 0 ? 3. : 1.7) * Area;
+            Bucket.Receive(Ground.CutToHeight(-100., Capacity - Bucket.Volume(), true));
+            Near(Bucket.Volume(), std::min(Capacity, Original.Volume()));
+            Audit();
+            Truck.Receive(Bucket.Take(.8 * Area));
+            Falling = Bucket.Take(Bucket.Volume());
+            Audit();
+            Ground.Fill(Falling.Take(Falling.Volume()));
+            Falling = Truck.Take(Truck.Volume());
+            Audit();
+            Ground.Fill(Falling.Take(Falling.Volume()));
+            Audit();
+        }
+    }
+    std::cout << "H mixed materials, 3 cell sizes x 1000 compact/cut/load/spill/tip cycles: max "
+        << MaximumAbsoluteT << " t, relative " << MaximumRelative << '\n';
+}
+
+void TimedSoilTransport()
+{
+    constexpr double HeightTolerance = 1.e-6;
+    const auto Simulate = [](int FPS, bool Stall)
+    {
+        constexpr int Center = 32 * Grid::Size + 32;
+        Grid G;
+        const double Initial = G.Mass();
+        std::vector<float> Heights(G.Cells.size(), 2.f), Bed = Heights;
+        int Writes = 0, Steps = 0;
+        G.Flow.WakeArea(Center);
+        MachineMotion::StepClock Clock;
+        const auto Step = [&](double Dt, const MachineMotion::Controls&)
+        {
+            if (Steps == 1)
+            {
+                assert(Writes == 0); // merely visiting a stable neighbour does not edit it
+                G.Cells[Center].Add(Material::Clay, 18.);
+                Heights[Center] = float(G.Cells[Center].Height());
+                G.Flow.WakeArea(Center);
+            }
+            if (Steps == 30)
+            {
+                G.Cells[Center + 2].Fill(G.Cells[Center].Cut(.8));
+                for (int I : {Center, Center + 2})
+                {
+                    G.Cells[I].Compact(.85, .79);
+                    Heights[I] = float(G.Cells[I].Height());
+                    G.Flow.WakeArea(I);
+                }
+            }
+            G.Flow.StepSparse(Dt, 768,
+                [&](int I) -> Column& { ++Writes; return G.Cells[I]; },
+                [](int) { return .79; },
+                [&](int I) { Heights[I] = float(G.Cells[I].Height()); },
+                [&](int I) { return double(Heights[I]); },
+                [&](int I) { return G.Cells[I].Layers.back(); }, Bed.data(), 1.);
+            ++Steps;
+        };
+        for (int Frame = 0; Frame < FPS;)
+        {
+            const int Elapsed = (Stall && Frame == FPS / 2) ? FPS / 10 : 1;
+            Clock.Advance(double(Elapsed) / FPS, {}, Step);
+            Frame += Elapsed;
+        }
+        assert(Steps == 60 && Writes > 0);
+        Near(G.Mass(), Initial + 18. * TonnesPerM3[static_cast<size_t>(Material::Clay)]);
+        return Heights;
+    };
+    const auto Reference = Simulate(60, false);
+    for (int FPS : {30, 60, 120})
+        for (bool Stall : {false,true})
+        {
+            const auto Trial = Simulate(FPS, Stall);
+            for (size_t I = 0; I < Trial.size(); ++I)
+                assert(std::abs(Trial[I] - Reference[I]) <= HeightTolerance);
+        }
+    std::cout << "J sparse soil heights agree within 1e-6 m at 30/60/120 fps including 100 ms stall\n";
+}
+
 int main()
 {
+    MixedLedger();
+    TimedSoilTransport();
     SettledBank();
     const int Center = 32 * Grid::Size + 32;
+    {
+        Grid Trace;
+        Trace.Cells[Center].Add(Material::Sand, 3.);
+        Trace.Cells[Center].Add(Material::Gravel, .3 * Epsilon);
+        const double Mass = Trace.Mass();
+        Trace.Flow.WakeArea(Center);
+        Trace.Settle();
+        assert(Trace.Cells[Center].Height() < 4.);
+        Near(Trace.Mass(), Mass);
+    }
     {
         Grid Dry,Wet;Wet.Wet=1;
         for(auto* Test:{&Dry,&Wet}){Test->Cells[Center].Add(Material::Clay,12);Test->Flow.WakeArea(Center);Test->Settle();}
