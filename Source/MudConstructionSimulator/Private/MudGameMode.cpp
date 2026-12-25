@@ -23,6 +23,7 @@
 #include "HAL/PlatformTime.h"
 #include "HAL/PlatformMemory.h"
 #include "Kismet/KismetSystemLibrary.h"
+#include "Kismet/GameplayStatics.h"
 #include "InputKeyEventArgs.h"
 #include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
@@ -55,6 +56,7 @@ using namespace Earthwork;
 constexpr double DeliveryFraction = 0.75;
 constexpr double FixedStep = MachineMotion::StepClock::Interval;
 const FVector2D ParkingOffsets[] = {{-5, -10.5}, {-4, -3.5}, {7, 10.5}, {8, 18}, {-10, 12}};
+const FVector2D CampaignParking[] = {{0,-9},{-16,-5},{-9,7},{0,6},{-19,10}};
 constexpr int32 LegacyVehicleCount = static_cast<int32>(EMudMachine::Loader);
 constexpr int32 SaveVersion = 3;
 FString ProfileWorldId=TEXT("Default");
@@ -676,8 +678,17 @@ void AMudOperator::BeginPlay()
 {
     Super::BeginPlay();
     const bool bSmoke = FParse::Param(FCommandLine::Get(), TEXT("MudSmokeTest"));
+    // Keep existing free-play worlds and isolated graphics/physics fixtures on their own terrain.
+    bCampaign=!bSmoke && !FParse::Param(FCommandLine::Get(),TEXT("MudFreePlay"));
+    for (const TCHAR* Flag : {TEXT("MudSoilLab"),TEXT("MudTerrainAudit"),TEXT("MudLoaderValidation"),
+        TEXT("MudSoilValidation"),TEXT("MudDynamicsValidation"),TEXT("MudWorldValidation"),
+        TEXT("MudCrossingValidation"),TEXT("MudBenchmark"),TEXT("MudMeasure"),TEXT("MudAtlas")})
+        if(FParse::Param(FCommandLine::Get(),Flag)) bCampaign=false;
+    FString Review;
+    if(FParse::Value(FCommandLine::Get(),TEXT("MudMaterialReview="),Review)||
+       FParse::Value(FCommandLine::Get(),TEXT("MudLightingReview="),Review)) bCampaign=false;
     Terrain = GetWorld()->SpawnActor<AMudTerrain>();
-    if (!Terrain || !Terrain->Initialize())
+    if (!Terrain || !Terrain->Initialize(bCampaign))
     {
         bInitializeFailed = true;
         UE_LOG(LogTemp, Error, TEXT("Could not initialize the valley. Rebuild generated world assets with tools/build-windows.ps1."));
@@ -686,6 +697,8 @@ void AMudOperator::BeginPlay()
         return;
     }
     ProfileWorldId=Terrain->GetWorldId();
+    bCampaign=ProfileWorldId.EndsWith(TEXT("-maja1"));
+    if(bCampaign) Active=0;
     bContactDebug=FParse::Param(FCommandLine::Get(),TEXT("MudContactDebug"));
     if(FParse::Param(FCommandLine::Get(),TEXT("MudSoilLab")))ProfileWorldId.RemoveFromEnd(TEXT("-soil-lab"));
     if(ProfileWorldId.IsEmpty())ProfileWorldId=TEXT("Default");
@@ -693,10 +706,33 @@ void AMudOperator::BeginPlay()
     for (int32 Id = 0; Id < UE_ARRAY_COUNT(ParkingOffsets); ++Id)
     {
         auto* Machine = GetWorld()->SpawnActor<AMudMachine>();
-        Machine->Initialize(static_cast<EMudMachine>(Id), OnFoot + ParkingOffsets[Id], *Terrain);
+        Machine->Initialize(static_cast<EMudMachine>(Id), OnFoot + (bCampaign?CampaignParking:ParkingOffsets)[Id], *Terrain);
+        if(bCampaign)
+        {
+            Machine->Heading=-90.;
+            Machine->bGrade=Id==0;
+            Machine->UpdatePose(*Terrain);
+        }
         Fleet.Add(Machine);
     }
     FString MaterialReviewFolder;
+    if(bCampaign)
+    {
+        Campaign.Route=ValleyRoute::Path();
+        Campaign.Inspect(*Terrain,true);
+        if(FParse::Param(FCommandLine::Get(),TEXT("MudCampaignValidation")))
+        {
+            bProtectSave=true;
+            const FString TestPath=FPaths::ProjectSavedDir()/TEXT("CrossingTest/Valley.json");
+            const bool Passed=FPaths::IsSamePath(TestPath,SavePath()) && !IFileManager::Get().FileExists(*TestPath) && VerifyCampaign();
+            bInitializeFailed=true;
+            FString Report;
+            if(FParse::Value(FCommandLine::Get(),TEXT("MudSmokeReport="),Report))
+                FFileHelper::SaveStringToFile(Passed?TEXT("passed"):TEXT("failed"),*Report);
+            FPlatformMisc::RequestExitWithStatus(false,Passed?0:1);
+            return;
+        }
+    }
     if (FParse::Value(FCommandLine::Get(),TEXT("MudMaterialReview="),MaterialReviewFolder))
     {
         bInitializeFailed=true; // Isolated rendering fixture; user progress is never loaded/saved.
@@ -848,6 +884,14 @@ void AMudOperator::BeginPlay()
     ResetFootMotion(LookYaw);
     Audio->Initialize();
     ResetMachineView();
+#if WITH_EDITOR
+    if(bCampaign && FParse::Param(FCommandLine::Get(),TEXT("MudCampaignTour")))
+    {
+        bProtectSave=true;
+        TourStage=0;
+    }
+    else
+#endif
     if(FParse::Param(FCommandLine::Get(),TEXT("MudMeasure")) || FParse::Param(FCommandLine::Get(),TEXT("MudAtlas")))
         BeginSurvey();
     else if(FParse::Value(FCommandLine::Get(),TEXT("MudLightingReview="),LightingFolder) && !LightingFolder.IsEmpty())
@@ -860,6 +904,11 @@ void AMudOperator::BeginPlay()
     {
         if (IFileManager::Get().FileExists(*LoadPath()))
             bProtectSave = !RestoreProgress();
+        else if(bCampaign)
+        {
+            Campaign.Banner=TEXT("Maja   /   Regnet tog vägen. Börja med gården, så får vi ut maskinerna.");
+            Campaign.BannerTime=8.;
+        }
         NextAutosave = FPlatformTime::Seconds() + AutosaveInterval;
     }
     Terrain->UpdateTiles(GetPosition());
@@ -869,11 +918,18 @@ void AMudOperator::BeginPlay()
     // terrain on its first frame. Cooked builds already have platform data.
     if (GetWorld()->WorldType==EWorldType::Game && FApp::CanEverRender())
         FAssetCompilingManager::Get().FinishAllCompilation();
+    if(bCampaign && FParse::Param(FCommandLine::Get(),TEXT("MudJournalValidation")))
+    {
+        bProtectSave=true;
+        NextAutosave=0.;
+        BeginJournalValidation();
+    }
 #endif
 }
 
 void AMudOperator::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+    CloseCampaignMenu();
     ClosePauseMenu();
     if (EndPlayReason == EEndPlayReason::Quit && NextAutosave > 0 && !bProtectSave)
         WriteProgress();
@@ -905,6 +961,13 @@ void AMudOperator::Tick(float Dt)
         ReviewLighting();
     }
     if(!SurveyDir.IsEmpty()) SurveyInput();
+#if WITH_EDITOR
+    if(TourStage!=INDEX_NONE)
+    {
+        Dt=1.f/6.f;
+        CampaignTourInput();
+    }
+#endif
     const double FrameStep = FMath::Min(0.25, static_cast<double>(Dt));
     if (FrameStep > 0)
     {
@@ -954,7 +1017,7 @@ void AMudOperator::Tick(float Dt)
     if (NextAutosave > 0 && !bProtectSave && FPlatformTime::Seconds() >= NextAutosave)
     {
         NextAutosave = FPlatformTime::Seconds() + AutosaveInterval;
-        Notify(WriteProgress() ? TEXT("Progress autosaved.") : TEXT("Could not autosave progress."));
+        Notify(WriteProgress() ? TEXT("Världen sparades automatiskt.") : TEXT("Autosparningen misslyckades."));
     }
     const int32 Width = Terrain->GetWorldSize();
     if (Location.X < 0 || Location.Y < 0 || Location.X > Width || Location.Y > Width)
@@ -978,7 +1041,10 @@ void AMudOperator::Step(double Dt, const MachineMotion::Controls& Controls)
         if (Controls.Throttle < -0.1)
             bCruise = false;
         const double Command = bCruise && FMath::Abs(Controls.Throttle) < 0.1 ? Cruise : Controls.Throttle;
+        const FVector2D Previous=Machine->Position;
         Machine->Drive(Dt, Command, Controls.Steering, Controls.Brake, *Terrain, Fleet);
+        if(bCampaign && Campaign.Chapter<6 && (Active==2||Active==3))
+            Campaign.RecordDrive(*Terrain,Active-2,Previous,Machine->Position,Machine->Cargo.Volume(),!Machine->RolledSide,Dt);
         Machine->Work(Dt, Controls.A, Controls.B, *Terrain, Fleet, Controls.Direct);
     }
     else
@@ -1013,7 +1079,10 @@ void AMudOperator::Step(double Dt, const MachineMotion::Controls& Controls)
             }
             if (Nearest)
             {
-                const double Available = Machine->Capacity() - Machine->Cargo.Volume();
+                double Available = Machine->Capacity() - Machine->Cargo.Volume();
+                if(bCampaign && Campaign.Chapter==6 && Active==3 && Nearest->Material==Material::Gravel &&
+                    FVector2D::Distance(Machine->Position,Campaign.Route[0])<=16. && Terrain->Delivery.LoadedM3()<6.501)
+                    Available=FMath::Min(Available,FMath::Max(0.,6.5-Terrain->Delivery.LoadedM3()));
                 auto Load = Terrain->DrawFromPile(*Nearest, Machine->Position, FMath::Min(Available, Dt * 6.4));
                 Machine->ReceiveLoad(Load,Terrain->Wetness(Nearest->Center));
                 Machine->SoilTool(Load,Terrain->Wetness(Nearest->Center));
@@ -1022,18 +1091,19 @@ void AMudOperator::Step(double Dt, const MachineMotion::Controls& Controls)
                 if (Load.Volume() < Epsilon)
                 {
                     bDepotLoad = false;
-                    Notify(Available < 0.01 ? TEXT("Bed full") : TEXT("Face exhausted. Reposition or use the excavator."));
+                    Notify(Available < 0.01 ? TEXT("Lastningen är klar.") : TEXT("Flytta närmare högen eller använd grävaren."));
                 }
             }
             else
             {
                 bDepotLoad = false;
-                Notify(TEXT("Park close to a material stockpile."));
+                Notify(TEXT("Parkera närmare ett upplag."));
             }
         }
     }
 
-    if (!bFinished)
+    if(bCampaign) UpdateCampaign(Dt);
+    else if (!bFinished)
     {
         auto* Truck = Fleet[static_cast<int32>(EMudMachine::Truck)];
         if (Truck->Cargo.Volume() < Truck->Capacity() * DeliveryFraction)
@@ -1283,7 +1353,7 @@ void AMudOperator::ToggleWorkLights()
     {
         Machine->SetWorkLights(!Machine->WorkLightsOn());
         Audio->Interface(TEXT("Switch"));
-        Notify(Machine->WorkLightsOn() ? TEXT("Work lights on") : TEXT("Work lights off"));
+        Notify(Machine->WorkLightsOn() ? TEXT("Arbetsljus på") : TEXT("Arbetsljus av"));
     }
 }
 
@@ -1318,7 +1388,7 @@ void AMudOperator::EnterExit()
         const TOptional<FVector2D> Exit = ExitPosition(*Machine);
         if (!Exit.IsSet())
         {
-            Notify(TEXT("No room to step out. Move the machine first."));
+            Notify(TEXT("Flytta maskinen så att du kan kliva ur."));
             return;
         }
         Machine->Halt();
@@ -1409,11 +1479,11 @@ void AMudOperator::Recover()
     auto* Machine = GetMachine();
     if (!Machine)
     {
-        Notify(TEXT("Enter a vehicle to recover it."));
+        Notify(TEXT("Kliv in i fordonet du vill återställa."));
         return;
     }
 
-    const FVector2D Parking = XY(Terrain->Start) + ParkingOffsets[Active];
+    const FVector2D Parking = XY(Terrain->Start) + (bCampaign?CampaignParking:ParkingOffsets)[Active];
     const auto IsClear = [&](FVector2D Position)
     {
         constexpr double Radius = 1.85;
@@ -1451,7 +1521,7 @@ void AMudOperator::Recover()
         }
         if (!bFound)
         {
-            Notify(TEXT("No clear recovery spot at the start yard."));
+            Notify(TEXT("Ingen ledig plats vid depån."));
             return;
         }
     }
@@ -1459,7 +1529,16 @@ void AMudOperator::Recover()
     Machine->StopWork();
     Machine->Position = Destination;
     Clock={};
-    Machine->Heading = 0;
+    Machine->Heading = bCampaign ? -90. : 0.;
+    if(bCampaign && (Active==2||Active==3))
+    {
+        for(auto& Trial:Campaign.Trials[Active-2]) Trial={};
+        if(Active==3 && Campaign.Chapter==6 && !Terrain->Delivery.Complete())
+        {
+            Terrain->Delivery.Reset();
+            Campaign.Unloading=false;
+        }
+    }
     Machine->RolledSide = 0;
     Machine->Boom = Machine->Kind == EMudMachine::Loader ? 5 : 15;
     Machine->Stick = -28;
@@ -1470,7 +1549,7 @@ void AMudOperator::Recover()
     Machine->UpdatePose(*Terrain);
     Terrain->UpdateTiles(Destination);
     UpdateCamera();
-    Notify(TEXT("Current vehicle recovered to the start yard."));
+    Notify(TEXT("Maskinen är tillbaka vid depån."));
 }
 
 void AMudOperator::Service()
@@ -1479,7 +1558,7 @@ void AMudOperator::Service()
     if (!Machine || (Machine->Kind != EMudMachine::Truck && Machine->Kind != EMudMachine::Dumper))
         return;
     bDepotLoad = !bDepotLoad;
-    Notify(bDepotLoad ? TEXT("Stockpile loading active. Keep the vehicle parked.") : TEXT("Stockpile loading stopped."));
+    Notify(bDepotLoad ? TEXT("Lastar från upplaget. Stå stilla.") : TEXT("Lastningen stoppades."));
 }
 
 void AMudOperator::Notify(const FString& Text)
@@ -1492,6 +1571,7 @@ void AMudOperator::Notify(const FString& Text)
 
 FString AMudOperator::MissionText() const
 {
+    if(bCampaign) return CampaignHint(Campaign.Tracked);
     if (Terrain && Terrain->IsSoilLab())
         return TEXT("Soil lab: soil x150, sand x210, wet clay x250, gravel x285, rock x310. Y800. 9 for diagnostics.");
     if (bInitializeFailed)
@@ -1538,6 +1618,23 @@ FString AMudOperator::SurveyText() const
 
 FString AMudOperator::StatusText() const { return MessageTime > 0 ? Message : FString(); }
 
+void AMudOperator::NewCampaign()
+{
+    if(!bCampaign || bInitializeFailed)return;
+    const FString Current=SavePath();
+    const FString Backup=FPaths::GetPath(Current)/FString::Printf(TEXT("Valley-%s.json"),*FGuid::NewGuid().ToString());
+    // Archive on explicit confirmation only. Leave an unreadable profile intact.
+    if((!bProtectSave && !WriteProgress()) ||
+       (IFileManager::Get().FileExists(*Current) && !IFileManager::Get().Move(*Backup,*Current,false)))
+    {
+        Notify(TEXT("Kunde inte arkivera kampanjen. Din värld ligger kvar."));
+        return;
+    }
+    bProtectSave=true;
+    NextAutosave=0;
+    UGameplayStatics::OpenLevel(this,FName(TEXT("/Game/Generated/Valley")));
+}
+
 void AMudOperator::Save()
 {
     if (WriteProgress())
@@ -1545,14 +1642,15 @@ void AMudOperator::Save()
         bProtectSave = false;
         if (NextAutosave > 0)
             NextAutosave = FPlatformTime::Seconds() + AutosaveInterval;
-        Notify(TEXT("Progress saved."));
+        Notify(TEXT("Världen sparades."));
     }
     else
-        Notify(TEXT("Could not save progress."));
+        Notify(TEXT("Det gick inte att spara."));
 }
 
 bool AMudOperator::WriteProgress() const
 {
+    if(bCampaign && bProtectSave && NextAutosave>0.)return false; // Preserve an incompatible or damaged profile.
     if (!Terrain || bInitializeFailed || Fleet.Num() != UE_ARRAY_COUNT(ParkingOffsets))
         return false;
     const auto Root = MakeShared<FJsonObject>();
@@ -1564,6 +1662,12 @@ bool AMudOperator::WriteProgress() const
     Root->SetNumberField(TEXT("footFacing"), FootFacing);
     Root->SetBoolField(TEXT("delivery"), bDelivery);
     Root->SetBoolField(TEXT("complete"), bFinished);
+    if(bCampaign)
+    {
+        auto Progress=Campaign.Save();
+        if(Campaign.Chapter==6) Terrain->Delivery.Save(*Progress);
+        Root->SetObjectField(TEXT("campaign"),Progress);
+    }
     Root->SetObjectField(TEXT("terrain"), Terrain->SaveTerrain());
     TArray<TSharedPtr<FJsonValue>> Vehicles;
     for (const auto* Machine : Fleet)
@@ -1666,7 +1770,7 @@ bool AMudOperator::RestoreProgress()
         Chosen >= Vehicles->Num() ||
         !Root->TryGetObjectField(TEXT("terrain"), TerrainData))
     {
-        Notify(TEXT("No compatible save found."));
+        Notify(TEXT("Ingen kompatibel sparfil hittades."));
         return false;
     }
     struct FRestore
@@ -1710,7 +1814,7 @@ bool AMudOperator::RestoreProgress()
             !(*Row)->TryGetNumberField(TEXT("rolled"), Entry.RolledSide) || FMath::Abs(Entry.RolledSide) > 1 ||
             !(*Row)->TryGetArrayField(TEXT("cargo"), Cargo) || (Cargo->Num() != 3 && Cargo->Num() != MaterialCount))
         {
-            Notify(TEXT("Vehicle data in the save is invalid."));
+            Notify(TEXT("Fel i sparade fordon."));
             return false;
         }
         const auto Optional=[&](const TCHAR* Key,double& Value,double Low,double High)
@@ -1726,13 +1830,13 @@ bool AMudOperator::RestoreProgress()
                 !FMath::IsFinite(Entry.Cargo.Volumes[M]) || Entry.Cargo.Volumes[M] < 0 ||
                 Entry.Cargo.Volumes[M] > Fleet[Id]->Capacity())
             {
-                Notify(TEXT("Invalid cargo in the save."));
+                Notify(TEXT("Fel i den sparade lasten."));
                 return false;
             }
         }
         if (Entry.Cargo.Volume() > Fleet[Id]->Capacity() + Epsilon)
         {
-            Notify(TEXT("Cargo exceeds vehicle capacity."));
+            Notify(TEXT("För stor last i sparfilen."));
             return false;
         }
         if ((*Row)->HasField(TEXT("bladeYaw")) && (!(*Row)->TryGetNumberField(TEXT("bladeYaw"), Entry.BladeYaw) ||
@@ -1754,7 +1858,7 @@ bool AMudOperator::RestoreProgress()
                !FMath::IsWithinInclusive(Entry.Bed.ManualTarget,0.,51.) ||
                (!Fleet[Id]->TipBed && (Entry.Bed.Angle>0 || Entry.Bed.Manual ||
                    (Entry.Tipping && Fleet[Id]->Kind!=EMudMachine::Dozer))))
-            { Notify(TEXT("Invalid vehicle motion data.")); return false; }
+            { Notify(TEXT("Fel i sparade fordonsrörelser.")); return false; }
             if(Fleet[Id]->Kind==EMudMachine::Dozer)
             {
                 if(!(*State)->TryGetNumberField(TEXT("lift"),Entry.Lift) ||
@@ -1780,6 +1884,20 @@ bool AMudOperator::RestoreProgress()
         Loader.Boom = 5;
         Machines.Add(Loader);
     }
+    FMudCampaign PendingCampaign;
+    auto PendingDelivery=Terrain->Delivery;
+    if(bCampaign)
+    {
+        const TSharedPtr<FJsonObject>* State=nullptr;
+        if(!Root->TryGetObjectField(TEXT("campaign"),State)||!PendingCampaign.Read(**State)) return false;
+        PendingCampaign.Route=Campaign.Route;
+        PendingDelivery={};
+        if(PendingCampaign.Chapter==6)
+        {
+            PendingDelivery.Configure(PendingCampaign.Route,PendingCampaign.Route[0],16.,ValleyRoute::Site(5).Center,8.,FMudCampaign::Payload,14.);
+            if(!PendingDelivery.Restore(**State,Machines[3].XY,DeliveryTrip::Gravel(Machines[3].Cargo)))return false;
+        }
+    }
     FVector2D Foot;
     double SavedFacing = LookYaw;
     Root->TryGetNumberField(TEXT("footFacing"), SavedFacing);
@@ -1788,7 +1906,7 @@ bool AMudOperator::RestoreProgress()
         !ValidPosition(Foot) || !Root->TryGetBoolField(TEXT("delivery"), bSavedDelivery) ||
         !Root->TryGetBoolField(TEXT("complete"), bSavedComplete) || !Terrain->RestoreTerrain(*TerrainData))
     {
-        Notify(TEXT("Terrain data in the save is invalid."));
+        Notify(TEXT("Ogiltig terräng i sparfilen."));
         return false;
     }
     for (int32 Id = 0; Id < Machines.Num(); ++Id)
@@ -1835,8 +1953,15 @@ bool AMudOperator::RestoreProgress()
     UpdateCamera();
     bDelivery = bSavedDelivery;
     bFinished = bSavedComplete;
+    if(bCampaign)
+    {
+        Campaign=MoveTemp(PendingCampaign);
+        Terrain->Delivery=MoveTemp(PendingDelivery);
+        Campaign.Inspect(*Terrain,true);
+        bFinished=Campaign.Chapter>6;
+    }
     bDepotLoad = bCruise = false;
-    Notify(TEXT("Progress restored."));
+    Notify(TEXT("Världen har lästs in."));
     return true;
 }
 
@@ -1863,7 +1988,7 @@ void AMudOperator::ApplyGraphicsPreset(int32 Level)
     // Keep the window, VSync and frame-rate limit chosen by the player.
     Settings->ApplyNonResolutionSettings();
     Settings->SaveSettings();
-    Notify(FString::Printf(TEXT("%s  |  TSR %.1f%%"),High?TEXT("Quality"):Fast?TEXT("Performance"):TEXT("Balanced"),Scale));
+    Notify(FString::Printf(TEXT("%s  |  TSR %.1f%%"),High?TEXT("Kvalitet"):Fast?TEXT("Prestanda"):TEXT("Balanserad"),Scale));
 }
 
 void AMudOperator::ToggleFullscreen()
@@ -1893,7 +2018,7 @@ void AMudOperator::ToggleFullscreen()
     Settings->ApplyResolutionSettings(false);
     Settings->ConfirmVideoMode();
     Settings->SaveSettings();
-    Notify(bFullscreen ? TEXT("Windowed") : TEXT("Fullscreen at desktop resolution"));
+    Notify(bFullscreen ? TEXT("Fönsterläge") : TEXT("Helskärm"));
 }
 
 void AMudOperator::Quit() { UKismetSystemLibrary::QuitGame(this, GetWorld()->GetFirstPlayerController(), EQuitPreference::Quit, false); }
@@ -1940,6 +2065,8 @@ void AMudOperator::SetupPlayerInputComponent(UInputComponent* Input)
     Input->BindAction(TEXT("Unload"), IE_Pressed, this, &AMudOperator::Unload);
     Input->BindAction(TEXT("Recover"), IE_Pressed, this, &AMudOperator::Recover);
     Input->BindAction(TEXT("Service"), IE_Pressed, this, &AMudOperator::Service);
+    Input->BindAction(TEXT("Campaign"), IE_Pressed, this, &AMudOperator::ToggleCampaignMenu);
+    Input->BindAction(TEXT("Markers"), IE_Pressed, this, &AMudOperator::ToggleCampaignMarkers);
     Input->BindAction(TEXT("Save"), IE_Pressed, this, &AMudOperator::Save);
     Input->BindAction(TEXT("Load"), IE_Pressed, this, &AMudOperator::Load);
     Input->BindAction(TEXT("Balanced"), IE_Pressed, this, &AMudOperator::BalancedMode);
@@ -1957,7 +2084,7 @@ void AMudHUD::DrawHUD()
 {
     Super::DrawHUD();
     const auto* Operator = Cast<AMudOperator>(GetOwningPawn());
-    if (!Operator || !Canvas)
+    if (!Operator || !Canvas || Operator->IsCampaignMenuOpen())
         return;
     const auto* Terrain = Operator->GetTerrain();
     const auto* Machine = Operator->GetMachine();
@@ -2000,6 +2127,11 @@ void AMudHUD::DrawHUD()
         return;
     }
 
+    if (Operator->HasCampaign() && Terrain)
+    {
+        DrawCampaign(*Operator);
+        return;
+    }
     if (!bInCab || Operator->bShowMap)
     {
         Rect(Panel, 22, 22, 600, 80);

@@ -1,4 +1,5 @@
 #include "MudTerrain.h"
+#include "MudCampaignTerrain.h"
 #include "TerrainSurface.h"
 #include "MudMachine.h"
 
@@ -99,7 +100,7 @@ AMudTerrain::AMudTerrain()
     }
 }
 
-bool AMudTerrain::Initialize()
+bool AMudTerrain::Initialize(bool bCampaign)
 {
     MaterialTable = DefaultMaterialTable;
     const TCHAR* MaterialNames[] = {TEXT("Soil"), TEXT("Gravel"), TEXT("Rock"), TEXT("Sand"), TEXT("Clay")};
@@ -196,15 +197,6 @@ bool AMudTerrain::Initialize()
     if (!Stone) return false;
     BoulderMesh->SetStaticMesh(Stone);
     BoulderMesh->SetMaterial(0,GeneratedMaterial(TEXT("Fieldstone")));
-    const TArray<TSharedPtr<FJsonValue>>* Rocks;
-    if(Data->TryGetArrayField(TEXT("boulders"),Rocks))for(const auto& V:*Rocks)
-    {
-        const auto& R=*V->AsObject();const FVector2D P=ReadXY(R);const double Radius=R.GetNumberField(TEXT("radius"));
-        const double Base=Height(P);
-        BoulderTiles.Add(TileIndex(P.X,P.Y),Boulders.Add({P,Radius,Base}));
-        BoulderMesh->AddInstance(FTransform(FRotator(0,FMath::Fmod(P.X*17+P.Y*13,360),0),
-            FVector(P.X,P.Y,Base+Radius*.18)*100,FVector(Radius*2,Radius*1.94,Radius*1.76)));
-    }
     for (const auto& Value : RiverData.GetArrayField(TEXT("fords")))
         Fords.Add(ReadXY(*Value->AsObject()));
     Data->TryGetBoolField(TEXT("roadContract"), bRoadContract);
@@ -229,6 +221,25 @@ bool AMudTerrain::Initialize()
             return false;
     }
 
+    // Sample the undisturbed creek first. The washed-out road changes only
+    // the bed, never the level of the water above it.
+    bSoilLab = FParse::Param(FCommandLine::Get(), TEXT("MudSoilLab"));
+    bCampaignRoute = bCampaign && !bSoilLab && WorldId==TEXT("earthworks-v4-42");
+    if (bCampaignRoute)
+    {
+        if (Samples != 2049 || Creek.IsEmpty()) return false;
+        BuildCampaignRoute();
+    }
+    const TArray<TSharedPtr<FJsonValue>>* Rocks;
+    if(Data->TryGetArrayField(TEXT("boulders"),Rocks))for(const auto& V:*Rocks)
+    {
+        const auto& R=*V->AsObject();const FVector2D P=ReadXY(R);const double Radius=R.GetNumberField(TEXT("radius"));
+        if (bCampaignRoute && CampaignCourse.Contains(Index(FMath::RoundToInt(P.X),FMath::RoundToInt(P.Y)))) continue;
+        const double Base=Height(P);
+        BoulderTiles.Add(TileIndex(P.X,P.Y),Boulders.Add({P,Radius,Base}));
+        BoulderMesh->AddInstance(FTransform(FRotator(0,FMath::Fmod(P.X*17+P.Y*13,360),0),
+            FVector(P.X,P.Y,Base+Radius*.18)*100,FVector(Radius*2,Radius*1.94,Radius*1.76)));
+    }
     Overview = FImageUtils::ImportFileAsTexture2D(Folder / TEXT("overview.png"));
     GroundMaterial = GeneratedMaterial(TEXT("Ground"));
     if (!GroundMaterial)
@@ -247,10 +258,15 @@ bool AMudTerrain::Initialize()
     for (const auto& Value : Data->GetArrayField(TEXT("trees")))
     {
         const FJsonObject& Tree = *Value->AsObject();
-        const FVector Position = ReadPosition(Tree) * 100.0;
+        FVector Position = ReadPosition(Tree) * 100.0;
         const double Scale = Tree.GetNumberField(TEXT("scale"));
         FTree Entry;
         Entry.XY = ReadXY(Tree);
+        if (bCampaignRoute)
+        {
+            if (CampaignCourse.Contains(Index(FMath::RoundToInt(Entry.XY.X), FMath::RoundToInt(Entry.XY.Y)))) continue;
+            Position.Z = Height(Entry.XY) * 100.;
+        }
         const double TrunkWidth = TreeVariation.FRandRange(0.25, 0.44);
         Entry.Root.Diameter=TrunkWidth*Scale;Entry.Root.Height=7.5*Scale;
         Tree.TryGetNumberField(TEXT("diameter"),Entry.Root.Diameter);
@@ -271,7 +287,6 @@ bool AMudTerrain::Initialize()
     Trunks->AddInstances(TrunkTransforms, false, false, false);
     Crowns->AddInstances(CrownTransforms, false, false, false);
     Spruces->AddInstances(SpruceTransforms, false, false, false);
-    bSoilLab = FParse::Param(FCommandLine::Get(), TEXT("MudSoilLab"));
     if(bSoilLab)WorldId+=TEXT("-soil-lab");
     if (bSoilLab) InitializeSoilLab();
     else
@@ -545,6 +560,27 @@ double AMudTerrain::ContactSink(FVector2D XY, bool bTracked, double LoadFraction
 Earthwork::Column AMudTerrain::OriginalColumn(int32 Cell) const
 {
     const FVector2D XY(Cell % Samples, Cell / Samples);
+    if (bCampaignRoute)
+    {
+        if (const float* Course = CampaignCourse.Find(Cell))
+        {
+            const double Depth = FMath::Max(0.f, *Course);
+            double Loose = 0.;
+            for (const auto& Pile : Piles)
+                if (FVector2D::DistSquared(Pile.Center,XY) < FMath::Square(Pile.Radius))
+                    Loose = Pile.Height * (1.-FVector2D::Distance(Pile.Center,XY)/Pile.Radius);
+            Column Result{Original[Cell]-Loose-32., {{Material::Rock, 8., 0., false},
+                {*Course < 0 ? Material::Clay : Material::Soil, 24. - Depth}}};
+            if (Depth > 0.)
+            {
+                Layer Wearing{Material::Gravel, Depth, .65};
+                Wearing.Volume /= Wearing.BulkFactor();
+                Result.Layers.push_back(Wearing);
+            }
+            Result.Add(Material::Gravel,Loose);
+            return Result;
+        }
+    }
     if (bSoilLab && XY.X >= 128 && XY.X <= 320 && XY.Y >= 720 && XY.Y <= 900)
     {
         const Material Type = XY.X < 190 ? Material::Soil : XY.X < 230 ? Material::Sand :
@@ -615,6 +651,21 @@ void AMudTerrain::InvalidateSamples(int32 X,int32 Y)
 
 void AMudTerrain::DirtyCell(int32 Cell)
 {
+    if(bCampaignRoute)
+    {
+        const int32 Y=Cell/Samples, X=Cell%Samples;
+        // The soft spot and the two approaches overlap their neighbouring
+        // sections. Invalidate those surveys together, including the shoulders.
+        if(X>=118 && X<=330 && Y>=1230 && Y<=1660)
+        {
+            for(int32 I=0;I<6;++I)
+            {
+                const auto& Site=ValleyRoute::Site(I);
+                if(Y<=Site.Entry.Y+5 && Y>=Site.Exit.Y-10)++RouteRevision[I];
+            }
+            if(Y>1625 || (Y>1518&&Y<1560) || (Y>1353&&Y<1502))++RouteRevision[6];
+        }
+    }
     const int32 X = Cell % Samples, Y = Cell / Samples;
     // Wheel and tool queries can occur again before the next rendered frame.
     InvalidateSamples(X,Y);
@@ -789,7 +840,7 @@ Earthwork::Load AMudTerrain::DrawFromPile(const FMudPile& Pile, FVector2D Approa
     return Result;
 }
 
-void AMudTerrain::Deposit(FVector2D XY, double Radius, const Earthwork::Load& Load)
+void AMudTerrain::Deposit(FVector2D XY, double Radius, const Earthwork::Load& Load, FDeliveryMark Mark)
 {
     if (Load.Volume() <= 0)
         return;
@@ -804,11 +855,11 @@ void AMudTerrain::Deposit(FVector2D XY, double Radius, const Earthwork::Load& Lo
     if (Area.IsEmpty())
         Area.Emplace(Index(FMath::Clamp(FMath::RoundToInt(XY.X), 0, Samples - 1),
             FMath::Clamp(FMath::RoundToInt(XY.Y), 0, Samples - 1)), 1.0);
-    ApplyFill(Area, Load);
+    ApplyFill(Area, Load, Mark);
 }
 
 void AMudTerrain::Pour(FVector Origin, FVector Direction, double Radius, const Earthwork::Load& Load,
-    double Moisture, double FlowVariation, FVector OutletVelocity)
+    double Moisture, double FlowVariation, FVector OutletVelocity, FDeliveryMark Mark)
 {
     if (Load.Volume() <= 0) return;
     const auto Kind=Load.DominantMaterial();
@@ -816,7 +867,7 @@ void AMudTerrain::Pour(FVector Origin, FVector Direction, double Radius, const E
     const double Variation=FlowVariation*(1.-Wet*.6);
     const FVector Velocity=Direction.GetSafeNormal2D()*((Kind==Material::Soil?.79:1.15)+.25*Variation)
         -FVector(0,0,1.3+.38*Variation);
-    Pours.Add({Origin,Velocity+OutletVelocity,Radius,Load,Wet});
+    Pours.Add({Origin,Velocity+OutletVelocity,Radius,Load,Wet,Mark});
 }
 
 void AMudTerrain::LandPour(FVector2D Contact, FPour& Pour)
@@ -828,7 +879,7 @@ void AMudTerrain::LandPour(FVector2D Contact, FPour& Pour)
     };
     Contact = InWorld(Contact);
     // The common active-cell solver handles runout after impact for every material.
-    Deposit(Contact, Pour.Radius * 0.87, Pour.Mass);
+    Deposit(Contact, Pour.Radius * 0.87, Pour.Mass, Pour.Mark);
     const FVector2D Direction=FVector2D(Pour.Velocity).GetSafeNormal();
     ContactSpray(Contact,Direction,Pour.Velocity.Size(),0,Pour.Mass.Volume()*3*(1.-Pour.Wet*.85));
     ShowSpill(FVector(Contact,Height(Contact)),Pour.Mass.Volume(),Pour.Mass.DominantMaterial(),
@@ -858,9 +909,14 @@ void AMudTerrain::AdvancePours(double Dt)
         FVector Next = Previous + Portion.Velocity * Dt + Gravity * (0.5 * Dt * Dt);
         Portion.Velocity += Gravity * Dt;
         bool bBedImpact = false;
+        const double Before = DeliveryTrip::Gravel(Portion.Mass);
         for (const auto& Receiver : MaterialReceivers)
             if (Receiver.IsValid() && Receiver->InterceptMaterial(Previous, Next, Portion.Velocity, Portion.Mass, true, Portion.Wet, Dt))
-            { bBedImpact = true; break; }
+            {
+                Delivery.Resolve(Portion.Mark, Before - DeliveryTrip::Gravel(Portion.Mass));
+                bBedImpact = true;
+                break;
+            }
         if (Portion.Mass.Volume() <= 0.)
         {
             Pours.RemoveAtSwap(Index, 1, EAllowShrinking::No);
@@ -984,7 +1040,7 @@ void AMudTerrain::Spread(FVector2D XY, FVector2D Across, FVector2D Reach, const 
     ApplyFill(Area, Load);
 }
 
-void AMudTerrain::ApplyFill(const TArray<TPair<int32, double>>& Area, const Earthwork::Load& Load)
+void AMudTerrain::ApplyFill(const TArray<TPair<int32, double>>& Area, const Earthwork::Load& Load, FDeliveryMark Mark)
 {
     double Total = 0;
     for (const auto& Sample : Area)
@@ -995,6 +1051,11 @@ void AMudTerrain::ApplyFill(const TArray<TPair<int32, double>>& Area, const Eart
         for (size_t M = 0; M < MaterialCount; ++M)
             Share.Volumes[M] = Load.Volumes[M] * Sample.Value / Total;
         Edit(Sample.Key).Fill(Share);
+        if (Mark.Trip)
+        {
+            const FVector2D Cell(Sample.Key % Samples, Sample.Key / Samples);
+            Delivery.Resolve(Mark, DeliveryTrip::Gravel(Share), &Cell);
+        }
         if (Share.Volume() > 0.075)
             TrackWear.Remove(Sample.Key);
         UpdateCell(Sample.Key, Share.Volume());
@@ -1440,7 +1501,8 @@ void AMudTerrain::BuildTile(int32 Id, int32 Step)
         const Material Kind = Surface(XY);
         const double Z = Heights[Cell], Finish = WorkFinish.FindRef(Cell), Wet = Wetness(XY);
         const FVector Up = Normal(XY);
-        bool Grass = Kind == Material::Soil && FMath::Abs(Original[Cell]-Z)<0.035 && FMath::Abs(Finish)<0.16;
+        bool Grass = Kind == Material::Soil && FMath::Abs(Original[Cell]-Z)<0.035 && FMath::Abs(Finish)<0.16
+            && (!bCampaignRoute || !CampaignCourse.Contains(Cell));
         for (const auto& Pile : Piles) Grass &= FVector2D::DistSquared(XY,Pile.Center)>=FMath::Square(Pile.Radius);
         // Elevated fill dries above the channel even inside the original wet corridor.
         const double Level=WaterLevel(XY);
@@ -1613,6 +1675,7 @@ void AMudTerrain::BuildGroundCover()
             if (Scatter.FRand() > Density)
                 continue;
             const int32 Cell = Index(FMath::RoundToInt(Point.X), FMath::RoundToInt(Point.Y));
+            if (bCampaignRoute && CampaignCourse.Contains(Cell)) continue;
             if (PlantByCell.Contains(Cell))
                 continue;
             if(Up.Z<.78 || Piles.ContainsByPredicate([&](const FMudPile& P)
@@ -1987,8 +2050,25 @@ void AMudTerrain::BuildMarkers()
         Add(White,{0,0,91},{13,13,16});
         Add(Trim,{0,0,119},{15,15,6});
     };
-    for(double Side:{-1.,1.}) Post({Start.X,Start.Y+Side*4.1},Yellow);
-    Anchor({Goal.X,Goal.Y});
+    if (bCampaignRoute)
+    {
+        // Keep the unloading square open. Delineators stand outside the
+        // running surface and the delivery board faces the approaching cab.
+        const auto Route = ValleyRoute::Path();
+        for (int32 I=16; I+1<Route.Num(); I+=24)
+        {
+            const FVector2D D=(Route[I+1]-Route[I-1]).GetSafeNormal();
+            if (Route[I].Y < 1330.) continue;
+            for(double Side:{-1.,1.}) Post(Route[I]+FVector2D(-D.Y,D.X)*Side*5.7,Yellow);
+        }
+        Anchor({Goal.X,Goal.Y-13.});
+        Parent->SetRelativeRotation(FRotator(0,90,0));
+    }
+    else
+    {
+        for(double Side:{-1.,1.}) Post({Start.X,Start.Y+Side*4.1},Yellow);
+        Anchor({Goal.X,Goal.Y});
+    }
     for(double Side:{-1.,1.})
     {
         Add(Steel,{0,Side*410,232},{23,23,540});
@@ -2205,6 +2285,11 @@ TSharedRef<FJsonObject> AMudTerrain::SaveTerrain() const
         for (const double Volume : Portion.Mass.Volumes)
             Values.Add(MakeShared<FJsonValueNumber>(Volume));
         Values.Add(MakeShared<FJsonValueNumber>(Portion.Wet));
+        if (Portion.Mark.Trip)
+        {
+            Values.Add(MakeShared<FJsonValueNumber>(Portion.Mark.Trip));
+            Values.Add(MakeShared<FJsonValueNumber>(Portion.Mark.GravelFraction));
+        }
         Falling.Add(MakeShared<FJsonValueArray>(MoveTemp(Values)));
     }
     Data->SetArrayField(TEXT("fallingLoads"), Falling);
@@ -2249,9 +2334,10 @@ bool AMudTerrain::RestoreTerrain(const TSharedPtr<FJsonObject>& Data)
         {
             const TArray<TSharedPtr<FJsonValue>>* Values;
             if (!Row->TryGetArray(Values) || (Values->Num() != 10 && Values->Num() != 7 + static_cast<int32>(MaterialCount) &&
-                Values->Num() != 8 + static_cast<int32>(MaterialCount)))
+                Values->Num() != 8 + static_cast<int32>(MaterialCount) &&
+                Values->Num() != 10 + static_cast<int32>(MaterialCount)))
                 return false;
-            double Number[8 + MaterialCount]{};
+            double Number[10 + MaterialCount]{};
             for (int32 I = 0; I < Values->Num(); ++I)
                 if (!(*Values)[I]->TryGetNumber(Number[I]) || !FMath::IsFinite(Number[I]))
                     return false;
@@ -2271,8 +2357,11 @@ bool AMudTerrain::RestoreTerrain(const TSharedPtr<FJsonObject>& Data)
             }
             const double Wet=Number[7+MaterialCount];
             if (Wet<0 || Wet>1) return false;
+            const double Trip = Number[8+MaterialCount], Ratio = Number[9+MaterialCount];
+            if (Trip < 0 || Trip > MAX_int32 || Trip != FMath::FloorToDouble(Trip) || Ratio < 0 || Ratio > 1)
+                return false;
             if (Mass.Volume() > 0.)
-                RestoredPours.Add({Position, Velocity, Radius, Mass,Wet});
+                RestoredPours.Add({Position, Velocity, Radius, Mass,Wet,{int32(Trip),Ratio}});
         }
     }
     for (const auto& Value : *Edits)

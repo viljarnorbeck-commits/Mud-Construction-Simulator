@@ -4,6 +4,7 @@
 #include "GameFramework/Actor.h"
 #include "Earthwork.h"
 #include "TreePhysics.h"
+#include "MudDelivery.h"
 #include "MudTerrain.generated.h"
 
 class UHierarchicalInstancedStaticMeshComponent;
@@ -62,7 +63,12 @@ public:
     };
 
     AMudTerrain();
-    bool Initialize();
+    bool Initialize(bool bCampaign = false);
+    uint32 GetRouteRevision(int32 I) const { return RouteRevision[I]; }
+    // The test fixture cuts, places and packs actual material in the lab
+    // world. It is never consulted by the live acceptance checks.
+    void PrepareCampaignTest(int32 SiteIndex, bool Alternative = false);
+    double RoadCover(FVector2D Point, double& Packing) const;
     double Height(FVector2D XY) const;
     double MeshHeight(FVector2D XY, FVector* SurfaceNormal = nullptr) const;
     FVector Normal(FVector2D XY) const;
@@ -76,12 +82,13 @@ public:
     Earthwork::Load Excavate(FVector2D XY, double Radius, double Amount, double ToolHeight);
     Earthwork::Load CutPass(FVector2D XY, FVector2D Across, FVector2D Reach, double Amount, double ToolHeight,
         FVector2D Slopes = FVector2D::ZeroVector, bool bBladePass = false);
+    FCampaignDelivery Delivery;
     Earthwork::Load DrawFromPile(const FMudPile& Pile, FVector2D Approach, double Amount);
     Earthwork::Load SweepCut(FVector From, FVector To, FVector2D Across, FVector2D Reach, double Amount,
         FVector2D Slopes = FVector2D::ZeroVector);
-    void Deposit(FVector2D XY, double Radius, const Earthwork::Load& Load);
+    void Deposit(FVector2D XY, double Radius, const Earthwork::Load& Load, FDeliveryMark Mark = {});
     void Pour(FVector Origin, FVector Direction, double Radius, const Earthwork::Load& Load, double Moisture = -1,
-        double FlowVariation = 0, FVector OutletVelocity = FVector::ZeroVector);
+        double FlowVariation = 0, FVector OutletVelocity = FVector::ZeroVector, FDeliveryMark Mark = {});
     void ContactSpray(FVector2D XY, FVector2D Direction, double Speed, double Slip, double Dose);
     void AdvancePours(double Dt);
     void RegisterMaterialReceiver(AMudMachine& Machine);
@@ -186,6 +193,7 @@ private:
         double Radius;
         Earthwork::Load Mass;
         double Wet = 0;
+        FDeliveryMark Mark{};
     };
     struct FContactMote
     {
@@ -213,6 +221,11 @@ private:
     int32 TilesPerSide = 0;
     int32 Seed = 0;
     FString WorldId;
+    void BuildCampaignRoute();
+    bool bCampaignRoute = false;
+    uint32 RouteRevision[7]{};
+    // Original wearing course in metres. A negative value denotes exposed clay.
+    TMap<int32, float> CampaignCourse;
     struct FGeology { FVector2D XY, Radii; Earthwork::Material Type; double Depth; };
     TArray<FGeology> Geology;
     struct FBoulder { FVector2D XY; double Radius; double Base; };
@@ -313,7 +326,7 @@ private:
     void DirtyCell(int32 Cell);
     TArray<int32> Cells(FVector2D XY, double Radius) const;
     TArray<TPair<int32, double>> ToolFootprint(FVector2D XY, FVector2D Across, FVector2D Reach, bool bBladePass) const;
-    void ApplyFill(const TArray<TPair<int32, double>>& Area, const Earthwork::Load& Load);
+    void ApplyFill(const TArray<TPair<int32, double>>& Area, const Earthwork::Load& Load, FDeliveryMark Mark = {});
     void LandPour(FVector2D Contact, FPour& Pour);
     FRiverSample RiverAt(double Y) const;
     FRiverSample CreekAt(double X) const;

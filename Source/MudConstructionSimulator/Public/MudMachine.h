@@ -286,6 +286,7 @@ private:
     TOptional<FVector> BladeHeapAnchor;
     bool bReceivedLoad = false;
     TOptional<FTransform> PreviousBedFrame;
+    TWeakObjectPtr<AMudTerrain> MaterialTerrain;
     double BladeHeapFraction = 0;
     double BladeFlowTravel = 0;
     double RenderedBladeTravel = 0;

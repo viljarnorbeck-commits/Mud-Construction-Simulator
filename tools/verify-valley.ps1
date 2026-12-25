@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Output,
-    [ValidateSet('SmokeTest','TerrainAudit','LoaderValidation','SoilValidation','WorldValidation','CrossingValidation','DynamicsValidation')]
-    [string[]]$Tests=@('SmokeTest','TerrainAudit','LoaderValidation','SoilValidation','WorldValidation','CrossingValidation','DynamicsValidation'),
+    [ValidateSet('SmokeTest','TerrainAudit','LoaderValidation','SoilValidation','WorldValidation','CrossingValidation','DynamicsValidation','CampaignValidation')]
+    [string[]]$Tests=@('SmokeTest','TerrainAudit','LoaderValidation','SoilValidation','WorldValidation','CrossingValidation','DynamicsValidation','CampaignValidation'),
     [string]$EngineRoot='C:/Program Files/Epic Games/UE_5.7'
 )
 $ErrorActionPreference='Stop'

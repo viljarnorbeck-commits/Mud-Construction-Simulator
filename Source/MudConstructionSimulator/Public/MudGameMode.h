@@ -6,6 +6,7 @@
 #include "Misc/Optional.h"
 #include "MachineMotion.h"
 #include "WorkerGait.h"
+#include "MudCampaign.h"
 #include "MudGameMode.generated.h"
 
 class AMudTerrain;
@@ -41,6 +42,19 @@ public:
     FString StatusText() const;
     bool IsCabView() const { return bCab; }
     bool IsPauseMenuOpen() const { return bPauseMenuOpen; }
+    bool IsCampaignMenuOpen() const { return CampaignMenu.IsValid(); }
+    bool HasCampaign() const { return bCampaign; }
+    bool CampaignNeedsRepair(int32 I) const { return I>=0 && I<Campaign.Chapter && I<FMudCampaign::Final && !Campaign.Reports[I].Ready; }
+    int32 CampaignChapter() const { return Campaign.Chapter; }
+    int32 CampaignTracked() const { return Campaign.Tracked; }
+    bool CampaignMarkers() const { return Campaign.Markers; }
+    FString CampaignHint(int32 Index) const;
+    FString CampaignReading(int32 Index) const;
+    FString CampaignRequirements(int32 Index) const;
+    FVector2D CampaignTarget(int32 Index) const;
+    void TrackMission(int32 Index);
+    void ToggleCampaignMarkers() { if (bCampaign) Campaign.Markers=!Campaign.Markers; }
+    void NewCampaign();
     static FBox2D PauseButtonBounds(FVector2D ScreenSize, int32 Button);
     float FrameSeconds = 0;
     bool bShowMap = false;
@@ -48,6 +62,20 @@ public:
     void ToggleContactDebug() { bContactDebug=!bContactDebug; }
     bool bShowHelp = true;
 private:
+    friend class AMudHUD;
+    bool bCampaign=false;
+    FMudCampaign Campaign;
+    TSharedPtr<class SWidget> CampaignMenu;
+    void ToggleCampaignMenu();
+    void CloseCampaignMenu();
+    void UpdateCampaign(double Dt);
+    void EnableDelivery();
+    bool VerifyCampaign();
+    void BeginJournalValidation();
+#if WITH_EDITOR
+    int32 TourStage=INDEX_NONE, TourFrame=0, TourRoute=0, TourLastShot=INDEX_NONE;
+    void CampaignTourInput();
+#endif
     UPROPERTY() TObjectPtr<UCameraComponent> Camera;
     UPROPERTY() TObjectPtr<USkeletalMeshComponent> FootAvatar;
     UPoseableMeshComponent* DriverAvatar = nullptr;
@@ -204,4 +232,5 @@ class AMudHUD : public AHUD
     GENERATED_BODY()
 public:
     void DrawHUD() override;
+    void DrawCampaign(const AMudOperator& Player);
 };

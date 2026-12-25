@@ -498,6 +498,7 @@ void AMudMachine::BuildBucket()
 
 void AMudMachine::Initialize(EMudMachine Type, FVector2D Location, AMudTerrain& Terrain)
 {
+    MaterialTerrain = &Terrain;
     Kind = Type;
     Position = Location;
     Heading = 0;
@@ -1214,6 +1215,7 @@ void AMudMachine::Drive(double Dt, double Throttle, double Steering, bool bBrake
         SoundImpactLevel = 0.95f;
         bSoundTreeImpact = false;
     }
+    if (bTruck) Terrain.Delivery.Drive(PreviousPosition, Position, DriveTravel, Dt, RolledSide != 0);
     const double Travel = bTracked ? FVector2D::DotProduct(Position - PreviousPosition, Forward) : DriveTravel;
     const double YawRadians = FMath::DegreesToRadians(FRotator::NormalizeAxis(Heading - PreviousHeading));
     LastYawRate=YawRadians/Dt;
@@ -1511,6 +1513,8 @@ void AMudMachine::ReceiveLoad(const Earthwork::Load& Added,double Wetness)
 {
     const double Amount=Added.Volume();
     if(Amount<=0) return;
+    if (Kind == EMudMachine::Truck && MaterialTerrain.IsValid())
+        MaterialTerrain->Delivery.Pickup(Position, Added);
     CargoWet=FMath::Lerp(CargoWet,FMath::Clamp(Wetness,0.,1.),Amount/(Cargo.Volume()+Amount));
     Cargo.Receive(Added);
 }
@@ -1617,6 +1621,9 @@ double AMudMachine::EmptyBucket(double Amount, AMudTerrain& Terrain, FVector Out
     if (XY.X > 1 && XY.Y > 1 && XY.X < Terrain.GetWorldSize() - 1 && XY.Y < Terrain.GetWorldSize() - 1)
     {
         const auto Released = Cargo.Take(Cargo.Volume() - Amount <= Epsilon ? Cargo.Volume() : Amount);
+        const FDeliveryMark Mark = Kind == EMudMachine::Truck ?
+            Terrain.Delivery.Release(Position, DeliveryTrip::Gravel(Cargo) + DeliveryTrip::Gravel(Released), Released) :
+            FDeliveryMark{};
         if (Kind == EMudMachine::Dozer)
         {
             const FVector2D Across = Horizontal(Tool->GetRightVector()).GetSafeNormal();
@@ -1659,7 +1666,7 @@ double AMudMachine::EmptyBucket(double Amount, AMudTerrain& Terrain, FVector Out
                 const Load Lane=I==Lanes-1?Stream:Stream.Take(Released.Volume()*Share[I]/Total);
                 Terrain.Pour(Point+Outlet->GetRightVector()*Across,PourDirection,
                     Kind==EMudMachine::Excavator?1.90:2.35,Lane,CargoWet,
-                    FMath::Sin(Phase*1.35+I*2.13),OutletVelocity);
+                    FMath::Sin(Phase*1.35+I*2.13),OutletVelocity,Mark);
             }
         }
         return Released.Volume();
@@ -2492,58 +2499,58 @@ FString AMudMachine::ContactReport() const
 FString AMudMachine::ToolDescription() const
 {
     if (RolledSide != 0)
-        return TEXT("Rolled over | Backspace to recover");
-    if(ContactBlock==EBlock::Water)return TEXT("Too deep | Reverse and raise the road");
-    if(ContactBlock==EBlock::Ground)return TEXT("Grounded | Reverse and grade the crest");
-    if(ContactBlock==EBlock::Obstacle)return TEXT("Obstacle | Back away and reposition");
+        return TEXT("Vält   /   Återställ med Backspace");
+    if(ContactBlock==EBlock::Water)return TEXT("För djupt   /   Backa och höj vägen");
+    if(ContactBlock==EBlock::Ground)return TEXT("Underredet tar i   /   Backa och jämna till");
+    if(ContactBlock==EBlock::Obstacle)return TEXT("Hinder   /   Backa och välj ett nytt spår");
     if (bBogged)
-        return TEXT("Bogged down | Ease off, then rock forwards / backwards");
+        return TEXT("Fast i leran   /   Gunga loss med W och S");
     if (FMath::Abs(Drivetrain.WheelSpeed - Speed) > 1.2 && FMath::Abs(DriveCommand) > 0.35)
-        return TEXT("Wheelspin | Reduce throttle to regain grip");
+        return TEXT("Slirar   /   Minska gasen");
     switch (Kind)
     {
     case EMudMachine::Dozer:
         if(DraftForceKN>0 && DraftForceKN>=BladeContact.PullKN && FMath::Abs(Speed)<.08 && DriveCommand>.5 && !bUnload)
-            return FString::Printf(TEXT("Draft %.0f kN | Raise blade for a shallower cut"),DraftForceKN);
+            return FString::Printf(TEXT("Motstånd %.0f kN   /   Höj bladet ett steg"),DraftForceKN);
         if (bUnload)
-            return TEXT("Spreading the load");
+            return TEXT("Sprider ut materialet");
         if (!IsBladeWorking())
-            return TEXT("Blade raised");
+            return TEXT("Bladet är höjt   /   V   Sänk bladet");
         if (!bBucketGround)
-            return TEXT("Down arrow | Lower blade");
+            return TEXT("Pil ned   /   Sänk bladet");
         if (!bGrade && Cargo.Volume() >= Capacity() - 0.01)
-            return TEXT("Full blade | spilling at wings | I to spread");
-        return IsMovingEarth() ? (bGrade ? TEXT("Grading the surface") : TEXT("Pushing soil")) :
-            (bGrade ? TEXT("Blade down | W to grade") : TEXT("Blade down | W to cut"));
+            return TEXT("Fullt blad   /   Sprid med I");
+        return IsMovingEarth() ? (bGrade ? TEXT("Jämnar ut underlaget") : TEXT("Schaktar")) :
+            (bGrade ? TEXT("Bladet nere   /   Kör med W för att jämna ut") : TEXT("Bladet nere   /   Kör med W för att schakta"));
     case EMudMachine::Excavator:
         if (bBucketObstructed)
-            return TEXT("Raise bucket or check bed capacity");
+            return TEXT("Höj skopan eller kontrollera flaket");
         if (DigPhase == EDigPhase::Lift)
-            return TEXT("Lifting bucket");
+            return TEXT("Lyfter skopan");
         if (bUnload)
-            return TEXT("Emptying bucket");
+            return TEXT("Tömmer skopan");
         if (Cargo.Volume() >= Capacity() - 0.01)
-            return TEXT("Bucket full | I to tip");
+            return TEXT("Full skopa   /   Tippa med I");
         if (DigPhase == EDigPhase::Approach)
-            return TEXT("Reaching for the ground");
+            return TEXT("Sänker skopan mot marken");
         if (DigPhase == EDigPhase::Scoop || IsMovingEarth())
-            return TEXT("Drawing the bucket through soil");
+            return TEXT("Drar skopan genom jorden");
         if (bDigMissed)
-            return TEXT("Ground out of reach | reposition and press V");
+            return TEXT("Når inte marken   /   Flytta och tryck V");
         if (FMath::Abs(Speed) >= 0.35)
-            return TEXT("Stop the tracks to dig");
+            return TEXT("Stanna maskinen för att gräva");
         if (bBucketGround)
-            return TEXT("Draw the stick in and curl the bucket to collect soil");
-        return TEXT("J/N boom | Shift+K/M bucket");
+            return TEXT("Dra in stickan och vinkla in skopan");
+        return TEXT("V   Gräv      I   Tippa");
     case EMudMachine::Loader:
         if (bBucketObstructed)
-            return TEXT("Raise bucket or check bed capacity");
+            return TEXT("Höj skopan eller kontrollera flaket");
         if (bUnload || Curl <= -32)
-            return TEXT("Tipping bucket");
+            return TEXT("Tippar skopan");
         if (Cargo.Volume() >= Capacity() - 0.01)
-            return TEXT("Bucket full | Raise and tip");
-        return IsMovingEarth() ? TEXT("Scooping material") : TEXT("Lower the edge and drive into a pile");
+            return TEXT("Full skopa   /   Lyft och tippa");
+        return IsMovingEarth() ? TEXT("Fyller skopan") : TEXT("Sänk skäret och kör in i högen");
     default:
-        return bUnload ? TEXT("Tipping") : (IsTipping() ? TEXT("Lowering bed") : TEXT("Hauling"));
+        return bUnload ? TEXT("Tippar") : (IsTipping() ? TEXT("Sänker flaket") : TEXT("R   Lasta vid upplag       I   Tippa"));
     }
 }
